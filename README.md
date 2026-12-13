@@ -1,6 +1,14 @@
-# FC.SDK: Free Canon SDK
+# SharpAstro.Canon.SDK
 
-Canon EOS camera control via PTP over USB, WiFi and Windows MTP. Pure managed C#, no EDSDK binary required.
+FC.SDK, the Free Canon SDK: Canon EOS camera control via PTP over USB, WiFi and Windows MTP. Pure managed C#, no EDSDK binary required.
+
+```bash
+dotnet add package SharpAstro.Canon.SDK        # talk to the camera
+dotnet add package SharpAstro.Canon.SDK.Raw    # decode the CR2 and CR3 files it writes
+```
+
+Up to 4.0 the packages were `FC.SDK` and `FC.SDK.Raw`, now deprecated in favour of these ids; the assemblies and the
+`FC.SDK` namespaces kept their names. [SharpAstro.Canon.SDK.Raw](https://www.nuget.org/packages/SharpAstro.Canon.SDK.Raw) has its own page.
 
 ## Why
 

@@ -27,7 +27,7 @@
   <ItemGroup>
     <!-- Share FC.SDK's license/readme so both packages ship identical metadata. -->
     <None Include="..\FC.SDK\license.txt" PackagePath="" Pack="True" />
-    <None Include="..\..\README.md" PackagePath="" Pack="True" />
+    <None Include="README.md" PackagePath="" Pack="True" />
   </ItemGroup>
 
   <ItemGroup>
