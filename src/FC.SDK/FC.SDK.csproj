@@ -4,7 +4,10 @@
 	<TargetFramework>net10.0</TargetFramework>
 	<RootNamespace>FC.SDK</RootNamespace>
 	<AssemblyName>FC.SDK</AssemblyName>
-	<PackageId>FC.SDK</PackageId>
+	<!-- The package id carries the org prefix and says what the library is for (SharpAstro/.github#20). Up to
+	     4.0 it was published as FC.SDK, deprecated on nuget.org in favour of this id; the move is why 5.0 is a
+	     major release. The assembly, the csproj and the namespace keep their names. -->
+	<PackageId>SharpAstro.Canon.SDK</PackageId>
 	<PackageTags>Astronomy,Canon,PTP,DSLR,USB,WiFi</PackageTags>
 	<Nullable>enable</Nullable>
 	<ImplicitUsings>enable</ImplicitUsings>
