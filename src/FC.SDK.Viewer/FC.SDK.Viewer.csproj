@@ -51,8 +51,9 @@
     <!-- 7.84 is the first with HDR: VulkanContext.Create(hdr: true), VkTexture.CreateFromRgbaFloat,
          VkRenderer.DrawHdrImage. 7.85 is the floor because the 7.83 and 7.84 packages depended on
          DIR.Lib.Debug instead of DIR.Lib, which would put two DIR.Lib assemblies in this build.
-         The pin is 7.107, the first with VkTexture.CreateDeferredFromYCbCr (the HEIF preview's GPU colour
-         conversion), so CI builds what a sibling build here does. -->
+         The HEIF preview's GPU colour conversion needs VkTexture.CreateDeferredFromYCbCr (first in 7.107);
+         the pins below (SdlVulkan 9.0.*, DIR 14.0.*) are far past it, so CI builds what a sibling build
+         here does. -->
     <!-- SharpAstro.SdlVulkan 9.0 is the first release built on SharpAstro.DIR 14 (SdlVulkan.Renderer #240);
          8.x is SdlVulkan.Renderer 7.129 under its new id (SharpAstro/.github#20). -->
     <PackageReference Include="SharpAstro.SdlVulkan" Version="9.0.*" />
