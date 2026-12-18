@@ -19,6 +19,9 @@
        collision-prone barewords (Node, Content, Size<T>). -->
   <ItemGroup>
     <Using Include="DIR.Lib.Layout" Alias="Layout" />
+    <!-- DIR.Lib 13.0 moved RGBAColor32 (and the other pixel types) to SharpAstro.Raster; this is the
+         project-level using its MIGRATION.md recipe names. -->
+    <Using Include="SharpAstro.Raster" />
   </ItemGroup>
 
   <ItemGroup>
@@ -50,16 +53,19 @@
          DIR.Lib.Debug instead of DIR.Lib, which would put two DIR.Lib assemblies in this build.
          The pin is 7.107, the first with VkTexture.CreateDeferredFromYCbCr (the HEIF preview's GPU colour
          conversion), so CI builds what a sibling build here does. -->
-    <!-- SharpAstro.SdlVulkan 8.0 is SdlVulkan.Renderer 7.129 under its new id (SharpAstro/.github#20). -->
-    <PackageReference Include="SharpAstro.SdlVulkan" Version="8.0.*" />
-    <!-- SharpAstro.DIR 12.0, which SharpAstro.SdlVulkan 8.0 is built against (DIR.Lib 11.140 under its new id). -->
-    <PackageReference Include="SharpAstro.DIR" Version="12.0.*" />
+    <!-- SharpAstro.SdlVulkan 9.0 is the first release built on SharpAstro.DIR 14 (SdlVulkan.Renderer #240);
+         8.x is SdlVulkan.Renderer 7.129 under its new id (SharpAstro/.github#20). -->
+    <PackageReference Include="SharpAstro.SdlVulkan" Version="9.0.*" />
+    <!-- SharpAstro.DIR 14.0, which SharpAstro.SdlVulkan 9.0 is built against: RGBAColor32 lives in SharpAstro.Raster
+         since 13.0, and DIR 14 pulls Codecs 4.x (Raster, Png). -->
+    <PackageReference Include="SharpAstro.DIR" Version="14.0.*" />
     <!-- The single-instance gate, shared with the TianWen viewer and GUI. -->
-    <!-- 1.8 is SharpAstro.SdlVulkan 8.0's floor (1.8.391); 1.2 fails restore with NU1605. -->
+    <!-- 1.8 is SharpAstro.SdlVulkan 9.0's floor (1.8.391); 1.2 fails restore with NU1605. -->
     <PackageReference Include="SharpAstro.AppShell" Version="1.8.*" />
     <!-- Heif: decodes a .HIF/.HEIC capture (Canon HDR PQ) for the HDR preview. 3.41 is the first with
-         HeifDecoder.DecodeYCbCr, the planes the GPU converts. -->
-    <PackageReference Include="SharpAstro.Heif" Version="3.41.*" />
+         HeifDecoder.DecodeYCbCr, the planes the GPU converts. 4.1 keeps every Codecs package on 4.x with
+         SharpAstro.DIR 14 (Raster 3.x beside Abstractions 4.x is CS0433). -->
+    <PackageReference Include="SharpAstro.Heif" Version="4.1.*" />
   </ItemGroup>
 
   <ItemGroup>
