@@ -259,6 +259,7 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
     private async Task<TcpClient> ConnectCommandAsync(CancellationToken ct)
     {
         var started = _time.GetTimestamp();
+        var left = ConnectBudget;
         Exception? last = null;
 
         for (int attempts = 1; ; attempts++)
@@ -266,7 +267,6 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
             ct.ThrowIfCancellationRequested();
 
             var attemptStarted = _time.GetTimestamp();
-            var left = ConnectBudget - _time.GetElapsedTime(started);
             var client = new TcpClient();
             try
             {
@@ -294,6 +294,13 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
             }
 
             left = ConnectBudget - _time.GetElapsedTime(started);
+            var pause = ConnectSpacing - _time.GetElapsedTime(attemptStarted);
+            if (pause > TimeSpan.Zero && left > TimeSpan.Zero)
+                await Task.Delay(pause < left ? pause : left, _time, ct);
+
+            // After the pause, which may use the budget up, and a little more: a timer fires late. The
+            // next attempt's bound is what is left, so it must not start with nothing.
+            left = ConnectBudget - _time.GetElapsedTime(started);
             if (left <= TimeSpan.Zero)
             {
                 throw new IOException(
@@ -304,10 +311,6 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
                     "client again and connect again. Otherwise check the host, and that the camera's Wi-Fi is on.",
                     last);
             }
-
-            var pause = ConnectSpacing - _time.GetElapsedTime(attemptStarted);
-            if (pause > TimeSpan.Zero)
-                await Task.Delay(pause < left ? pause : left, _time, ct);
         }
     }
 

@@ -465,6 +465,36 @@ public class PtpIpTransportTests
         transport.IsConnected.ShouldBeFalse();
     }
 
+    /// <summary>
+    /// The budget may run out during the pause between two attempts, and a timer always fires a little
+    /// late, so the time left is then below zero. That is the end of the budget like any other: it used
+    /// to reach the next attempt as its timeout, which a <see cref="CancellationTokenSource"/> refuses
+    /// (or, at one millisecond, takes for "never").
+    /// </summary>
+    [Fact]
+    public async Task ABudgetThatRunsOutBetweenTwoAttemptsIsTheSameFailure()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var port = FreePort();
+
+        // Attempts at 0 and 1 s, each over by 0.1 s; the pause after the second is cut to the 0.4 s left.
+        await using var transport = new PtpIpTransport("127.0.0.1", port, "test", timeProvider: new LateTimers())
+        {
+            ConnectAttempt = TimeSpan.FromMilliseconds(100),
+            ConnectBudget = TimeSpan.FromSeconds(1.5),
+        };
+        var failed = await Should.ThrowAsync<IOException>(() => transport.ConnectAsync(timeout.Token));
+
+        failed.Message.ShouldContain("(2 attempts)");
+    }
+
+    /// <summary>The system's clock with every timer 20 ms late, as a busy machine's are.</summary>
+    private sealed class LateTimers : TimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            base.CreateTimer(callback, state, dueTime > TimeSpan.Zero ? dueTime + TimeSpan.FromMilliseconds(20) : dueTime, period);
+    }
+
     /// <summary>The caller's token ends the retrying at once, as a cancellation.</summary>
     [Fact]
     public async Task TheCallersTokenEndsTheConnectRetries()
