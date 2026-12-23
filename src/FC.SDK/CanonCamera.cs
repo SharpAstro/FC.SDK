@@ -104,16 +104,33 @@ public sealed class CanonCamera : IAsyncDisposable
     public string DeviceId => _transport.DeviceId;
 
     /// <summary>
-    /// Battery level (0–100%). The remaining capacity Canon's <c>BatteryInfoEx</c> (0xD21C) last announced on the
-    /// event stream, which is the figure the body's own "Battery info" menu shows; otherwise the standard PTP property
-    /// 0x5001, read on session open. Null when neither is available.
+    /// Battery level (0–100%) as last known, with no I/O: the remaining capacity Canon's <c>BatteryInfoEx</c> (0xD21C)
+    /// last announced on the event stream, otherwise the standard PTP property 0x5001 as last read (on session open, or
+    /// by <see cref="ReadBatteryLevelPercentAsync"/>). Null when neither is available.
     /// </summary>
     /// <remarks>
-    /// The two are not equally precise. An EOS R6 refuses 0x5001 (this used to stay null there) and answers 0xD21C
-    /// exactly as its menu does: 8, 94 and 96 %, LP-E6N and LP-E6NH. An EOS 6D has no 0xD21C and answers 0x5001 with a
-    /// coarse level: 100 while its menu showed 88 %. See <see cref="CanonBattery"/>.
+    /// <b>It can be well behind the battery.</b> An EOS R6 announces 0xD21C only when it measures, which it does not do
+    /// by itself in a session: 99 % stood for 65 minutes of live view while the battery went to 67 (issue #57). A 6D's
+    /// 0x5001 is read once on session open and stood at 100 while the body said 75. Call
+    /// <see cref="ReadBatteryLevelPercentAsync"/> for a current figure; it refreshes this one too. The two bodies are
+    /// not equally precise either: an R6 refuses 0x5001 and its measured 0xD21C matches its menu (8, 94 and 96 %), while
+    /// a 6D has no 0xD21C and answers 0x5001 with a coarse level (100 while its menu showed 88 %). See
+    /// <see cref="CanonBattery"/>.
     /// </remarks>
     public byte? BatteryLevelPercent => _canon.BatteryCapacityPercent ?? _canon.BatteryLevelPercent;
+
+    /// <summary>
+    /// Makes the body measure its battery now and returns the percentage, refreshing <see cref="BatteryLevelPercent"/>.
+    /// </summary>
+    /// <remarks>
+    /// On a body with <c>BatteryInfo</c> (0xD1A6, an EOS R6) this reads it, and that read is what makes the body
+    /// measure and re-send 0xD21C: it has a side effect, which is why it is a call and not a property. On a body without
+    /// it (an EOS 6D) it asks for the standard 0x5001 again, which a 6D answers fresh mid-session. Reading every 30 s
+    /// for 30 minutes of live view kept an R6 within a point of its own menu and did not disturb live view (issue #57).
+    /// <see cref="EdsError.DeviceBusy"/> with a null percentage when the body was busy; try again later.
+    /// </remarks>
+    public Task<(EdsError Error, byte? Percent)> ReadBatteryLevelPercentAsync(CancellationToken ct = default) =>
+        _canon.MeasureBatteryPercentAsync(ct);
 
     /// <summary>Camera serial number from PTP GetDeviceInfo. Available after session open.</summary>
     public string? SerialNumber => _canon.SerialNumber;
@@ -1114,8 +1131,9 @@ public sealed class CanonCamera : IAsyncDisposable
     /// <remarks>
     /// An EOS R6 sends the name of a Sigma 35mm F1.4 DG HSM Art behind a 0 byte
     /// (<c>00 "35mm"</c>, where a 6D sends <c>"35mm"</c>). That byte is skipped when
-    /// <c>LensStatus</c> (0xD1A8) says a lens is fitted, and only then: on a bare 6D the bytes
-    /// after it are the previous lens's name, on a bare R6 62 other bytes (issue #28). <see cref="GetPropertyStringAsync"/> on
+    /// <c>LensStatus</c> (0xD1A8) says a lens is fitted, and only then: on a bare mount a 0 leads
+    /// too, and the bytes after it are the previous lens's name on a 6D and non-text bytes on an R6
+    /// (issue #28). <see cref="GetPropertyStringAsync"/> on
     /// <see cref="EdsPropertyId.LensName"/> still stops at the first 0.
     /// </remarks>
     public async Task<(EdsError Error, string? Value)> GetLensNameAsync(CancellationToken ct = default)
@@ -1387,6 +1405,14 @@ public sealed class CanonCamera : IAsyncDisposable
         await _canon.GetCustomFunctionBlockAsync(refresh: false, ct);
 
     /// <summary>
+    /// Reads the Custom Function block, with <paramref name="refresh"/> asking the camera to emit it
+    /// afresh (0x9127, then a drain) instead of answering from the event cache. Needed to see a change
+    /// made in the camera's own menu on a body that does not announce one by itself.
+    /// </summary>
+    public async Task<(EdsError Error, CanonCustomFunctionBlock? Block)> GetCustomFunctionBlockAsync(bool refresh, CancellationToken ct = default) =>
+        await _canon.GetCustomFunctionBlockAsync(refresh, ct);
+
+    /// <summary>
     /// Writes a modified Custom Function data block back to the camera.
     /// Read the block first with <see cref="GetCustomFunctionBlockAsync"/>, modify via
     /// <see cref="CanonCustomFunctionBlock.SetValue"/>, then write back.
@@ -1587,12 +1613,53 @@ public sealed class CanonCamera : IAsyncDisposable
     public async Task<(EdsError Error, ReadOnlyMemory<byte> Jpeg, CanonEvfFrameInfo Info)> GetLiveViewFrameAndInfoAsync(
         CancellationToken ct = default)
     {
+        var requested = _time.GetTimestamp();
         var (err, envelope) = await _canon.GetViewfinderEnvelopeAsync(ct);
         if (err is not EdsError.OK || envelope.Length is 0) return (err, ReadOnlyMemory<byte>.Empty, default);
 
         var jpeg = CanonViewfinderFrame.Decode(envelope, out var info);
+        if (info.MadeAt is { } madeAt) LearnFrameClock(requested, madeAt);
         return (EdsError.OK, jpeg, info);
     }
+
+    // Host time minus body time, in ticks: the smallest (request time - record 10) of any frame read
+    // through GetLiveViewFrameAndInfoAsync, a pan's own reads included. GetLiveViewFrameAsync and
+    // the other readers do not feed it. A frame made before its request gives at least the true
+    // offset, so the freshest such frame sets it. Its error can go either way (issue #30):
+    // - Late: a session that has seen only stale frames (an R6 over PTP/IP handed out frames up to
+    //   9.6 s old) reads made times late, so a frame made just before a pan can pass as made after
+    //   it, which is how every frame was judged before.
+    // - Early: a frame the body makes while its own poll is in flight gives up to that poll's
+    //   length less, so made times read early. A pan's first frames can then be taken for its
+    //   start, and a pan the body clamps runs out the settle timeout.
+    // This timestamp and a pan's send time are both taken before PtpSession's half-duplex gate, so
+    // a GetEvent in flight widens both errors. It is never reset: a body clock set back mid-session
+    // would leave every later frame "made before", and every verified pan to a clamped target would
+    // run out its timeout. long.MaxValue until a frame with record 10 arrives.
+    private long _frameClockOffsetTicks = long.MaxValue;
+
+    private void LearnFrameClock(long requested, TimeSpan madeAt)
+    {
+        var offset = (HostTime(requested) - madeAt).Ticks;
+        var seen = Interlocked.Read(ref _frameClockOffsetTicks);
+        while (offset < seen)
+        {
+            var was = Interlocked.CompareExchange(ref _frameClockOffsetTicks, offset, seen);
+            if (was == seen) break;
+            seen = was;
+        }
+    }
+
+    private TimeSpan HostTime(long timestamp) => _time.GetElapsedTime(0, timestamp);
+
+    /// <summary>
+    /// When a frame was made, on the host clock, or null when it carries no record 10 or no offset
+    /// has been learnt yet.
+    /// </summary>
+    private TimeSpan? MadeOnHost(CanonEvfFrameInfo info) =>
+        info.MadeAt is { } madeAt && Interlocked.Read(ref _frameClockOffsetTicks) is var offset && offset != long.MaxValue
+            ? madeAt + TimeSpan.FromTicks(offset)
+            : null;
 
     // --- Live view magnification ---
     //
@@ -1812,15 +1879,39 @@ public sealed class CanonCamera : IAsyncDisposable
     /// corner of the room, and centring it moved the live-view JPEG from 112K to 138K. If focus
     /// matters and the position is not known, set it rather than inherit it.
     /// </para>
+    /// <para>
+    /// <b>An EOS R6 drops a pan sent just after zooming out to 1×.</b> It answers <c>OK</c> and the
+    /// magnifier never moves. Timed from the call of <c>SetEvfZoomAsync(1, verify: false)</c> from 5×
+    /// to the pan's answer, no pan answered at 10–54 ms landed (0 of 17, WPD raw ioctl), nor at
+    /// 18–64 ms over PTP/IP (0 of 19); every pan answered at 68–125 ms landed (34 of 34), and at
+    /// 67–143 ms over PTP/IP (41 of 41); at 55–66 ms over WPD raw ioctl, 3 of 9 did (issue #46). A 6D
+    /// lands it 4 times in 4 at 3–4 ms (issue #30, <c>FC.SDK.Diagnostics zoompan</c>). A verified
+    /// pan that the body dropped
+    /// waits out its 3 s timeout and answers <c>OK</c> with the whole-sensor rect, as every 1× pan
+    /// does; only <see cref="CanonEvfFrameInfo.Magnifier"/> read afterwards shows that the magnifier
+    /// did not move (from the code: a dropped verified pan was not timed). Zoom with the default
+    /// <c>verify</c>, which waits for the 1× frame, before panning: a pan sent right after such a
+    /// zoom from 5× landed 20 times in 20 on an R6 over WPD raw ioctl (<c>pan</c>, check C1).
+    /// </para>
     /// </remarks>
     /// <param name="verify">
     /// Wait for the move to appear in the magnifier rect (record 13), or in the zoom rect when the
-    /// body sends no record 13, and return the zoom rect of that frame. On by default: the body
-    /// streams pre-move frames afterwards (for up to a second over WPD, up to 2 s on an R6 over
-    /// PTP/IP), so an immediate read reports the <i>previous</i> position — which looks exactly like a
-    /// pan that did not work. Settling on record 13 is what makes a 1× pan return at once: on record
-    /// 18, which does not move at 1×, it waited out the whole 3 s timeout (3021–3144 ms on an R6 and a
-    /// 6D over WPD raw ioctl before; 151–408 ms after).
+    /// body sends no record 13, and return the zoom rect of that frame. On by default: frames made
+    /// before the move keep arriving after it (on an R6 over PTP/IP, up to 2.7 s after they were made
+    /// in one run and 9.6 s on a congested link), so an immediate read reports the <i>previous</i>
+    /// position — which looks exactly like a pan that did not work. When the body stamps its frames
+    /// (record 10, <see cref="CanonEvfFrameInfo.MadeAt"/>), only a frame made after the command can
+    /// settle the call; one made before it only updates where the pan started. The two clocks are
+    /// matched on frames read through <see cref="GetLiveViewFrameAndInfoAsync"/>, this call's own
+    /// reads included. The body still takes its own time to show a pan, inside the 3 s timeout:
+    /// 60–120 ms on an R6 over WPD raw ioctl and 150–270 ms over PTP/IP, 140–350 ms on a 6D over WPD
+    /// raw ioctl (about 300 ms at 5×, issue #30). <b>A pan sent within that delay after an
+    /// unverified one can still settle on the earlier pan's landing</b>, since the body makes that
+    /// frame after the command: a 6D's capture in issue #30 has one, made 26 ms after a pan sent
+    /// 306 ms after an unverified one. Verify each pan, or wait that delay out, before the next.
+    /// Settling on record 13 is what makes a 1× pan return at once: on record 18, which does not
+    /// move at 1×, it waited out the whole 3 s timeout (3021–3144 ms on an R6 and a 6D over WPD raw
+    /// ioctl before; 151–408 ms after).
     /// At 1× the returned rect is the whole sensor; the magnifier is in
     /// <see cref="CanonEvfFrameInfo.Magnifier"/>.
     /// </param>
@@ -1849,6 +1940,7 @@ public sealed class CanonCamera : IAsyncDisposable
             }
         }
 
+        var sent = HostTime(_time.GetTimestamp());
         var err = await _canon.EvfZoomPositionAsync(x, y, ct);
         if (err is not EdsError.OK)
         {
@@ -1861,9 +1953,24 @@ public sealed class CanonCamera : IAsyncDisposable
         // Settled on the magnifier rect (record 13) when the body sends it: a pan moves it at every
         // magnification, where the zoom rect (record 18) stays the whole sensor at 1x and used to run
         // the whole settle timeout out. See CanonViewfinderFrame.PanSettled.
+        //
+        // A frame made before the command went out cannot show the pan, wherever it arrives: it
+        // only says where the magnifier was, so it becomes the start instead. Over PTP/IP an R6 hands
+        // out frames up to 2.7 s after it made them (9.6 s on a congested link), and judged on
+        // arrival alone an earlier pan's landing passed for this one's (5 false settles in 40 pans
+        // replayed over PTP/IP, issue #30). An earlier pan's landing that the body makes after the
+        // command still passes; see the verify remarks. A body without record 10 is judged on
+        // arrival, as before.
         var from = start ?? default;
-        var settled = await WaitForFrameInfoAsync(
-            i => CanonViewfinderFrame.PanSettled(from, i, x, y), ZoomSettleTimeout, ct);
+        var settled = await WaitForFrameInfoAsync(i =>
+        {
+            if (MadeOnHost(i) is { } made && made < sent)
+            {
+                from = i;
+                return false;
+            }
+            return CanonViewfinderFrame.PanSettled(from, i, x, y);
+        }, ZoomSettleTimeout, ct);
 
         if (settled?.Magnifier is { } m && (m.X != x || m.Y != y))
             _logger.LogDebug("SetEvfZoomPosition({X},{Y}) clamped to ({LX},{LY})", x, y, m.X, m.Y);
@@ -1910,7 +2017,9 @@ public sealed class CanonCamera : IAsyncDisposable
     /// Returns when the camera accepts the command, not when focus is achieved. That distinction
     /// matters: tearing down live view while a hunt is still running left a 6D answering
     /// <see cref="EdsError.DeviceBusy"/> to every release for three minutes. Watch the event stream,
-    /// and call <see cref="CancelAutoFocusAsync"/> before stopping live view.
+    /// and call <see cref="CancelAutoFocusAsync"/> before stopping live view; on an EOS R6 a cancel
+    /// sent later, even in a new session, still ends the refused writes described in its remarks:
+    /// the next start answered OK, in 3 runs of 3 (issue #60).
     /// </para>
     /// </remarks>
     public async Task<EdsError> AutoFocusLiveViewAsync(CancellationToken ct = default)
@@ -2035,7 +2144,12 @@ public sealed class CanonCamera : IAsyncDisposable
     /// <remarks>
     /// Required, not optional, after <see cref="AutoFocusLiveViewAsync"/>: that call returns on
     /// acceptance rather than on focus, and stopping live view with a hunt still in flight left a 6D
-    /// answering <see cref="EdsError.DeviceBusy"/> to every release for three minutes.
+    /// answering <see cref="EdsError.DeviceBusy"/> to every release for three minutes. On an EOS R6
+    /// the AF locks (the AF frame's <see cref="CanonEvfAfFrame.InFocus"/>) and stays locked until this
+    /// call, through a release (record 8 logged in 1 run), and while it does the body refuses
+    /// <c>Evf_OutputDevice</c> writes (the stop's restore, and every start), across a new session: for
+    /// at least 136 s after a reopen, in 1 run. After this call, sent in the new session, the next
+    /// start answered OK, in 3 runs of 3 (issue #60).
     /// </remarks>
     public Task<EdsError> CancelAutoFocusAsync(CancellationToken ct = default) => _canon.AfCancelAsync(ct);
 

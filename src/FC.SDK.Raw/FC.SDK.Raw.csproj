@@ -4,7 +4,10 @@
     <TargetFramework>net10.0</TargetFramework>
     <RootNamespace>FC.SDK.Raw</RootNamespace>
     <AssemblyName>FC.SDK.Raw</AssemblyName>
-    <PackageId>FC.SDK.Raw</PackageId>
+    <!-- The package id carries the org prefix and says what the library is for (SharpAstro/.github#20). Up to
+         4.0 it was published as FC.SDK.Raw, deprecated on nuget.org in favour of this id; the move is why 5.0 is a
+         major release. The assembly, the csproj and the namespace keep their names. -->
+    <PackageId>SharpAstro.Canon.SDK.Raw</PackageId>
     <PackageTags>Astronomy,Canon,CR2,CR3,RAW,DSLR,Demosaic,TIFF</PackageTags>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -24,7 +27,7 @@
   <ItemGroup>
     <!-- Share FC.SDK's license/readme so both packages ship identical metadata. -->
     <None Include="..\FC.SDK\license.txt" PackagePath="" Pack="True" />
-    <None Include="..\..\README.md" PackagePath="" Pack="True" />
+    <None Include="README.md" PackagePath="" Pack="True" />
   </ItemGroup>
 
   <ItemGroup>
@@ -44,9 +47,9 @@
     <ProjectReference Include="..\..\..\Codecs\src\SharpAstro.Tiff\SharpAstro.Tiff.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(UseLocalSiblings)' != 'true'">
-    <PackageReference Include="SharpAstro.Jpeg" Version="3.34.*" />
-    <PackageReference Include="SharpAstro.Exif" Version="3.34.*" />
-    <PackageReference Include="SharpAstro.Tiff" Version="3.34.*" />
+    <PackageReference Include="SharpAstro.Jpeg" Version="4.1.*" />
+    <PackageReference Include="SharpAstro.Exif" Version="4.1.*" />
+    <PackageReference Include="SharpAstro.Tiff" Version="4.1.*" />
   </ItemGroup>
 
   <ItemGroup>

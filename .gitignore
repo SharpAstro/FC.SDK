@@ -5,6 +5,8 @@ obj/
 .vs/
 *.CR2
 *.cr2
+# The test fixture is the exception: tracked through LFS (.gitattributes), or every CR2 test skips.
+!src/FC.SDK.Raw.Tests/Fixtures/*.CR2
 *.yml
 MISC
 rev/

@@ -123,8 +123,51 @@ Same sitting, builds alternated, WPD raw ioctl, 2026-11-13. Record 13 read the p
 after every call. Re-run over WPD COM and PTP/IP on 2026-11-14, the 1× pan went from 3039–3554 ms
 to 174–657 ms on a 6D, and from 3099–3146 ms to 391–425 ms on an R6 over COM. An R6 over PTP/IP
 sometimes stalls a fetch for 1.6–1.8 s, and there a 1× pan took 609–4595 ms and a 5× one up to
-5640 ms. On that transport a pan can also return a position from before the move, as the settle on
-record 18 could too; the rule that would rule it out is still open.
+5640 ms. On that transport a pan could also return a position from before the move: the body hands
+out frames up to 2.7 s after it made them (9.6 s on a congested link), so an earlier pan's landing
+arrived after the command and passed for this one's (5 false settles in 40 pans replayed from an
+R6's captures, issue #30). The settle now reads when each frame was made (record 10) and judges only
+frames made after the command; one made before it only says where the pan started. Replayed on the
+same captures, 1 false settle was left, inside the uncertainty on when its frame was made.
+
+**It does not cover an earlier pan whose landing the body makes after the command.** A pan sent
+within the body's own delay after an unverified one can still settle there: in a 6D's capture in
+issue #30, a pan sent 306 ms after an unverified one met that pan's landing made 26 ms after its own
+command. Verify each pan, or wait that delay out, before the next. The delay itself is waited out
+inside the 3 s timeout: 60–120 ms on an R6 over WPD raw ioctl and 150–270 ms over PTP/IP, 140–350 ms
+on a 6D over WPD raw ioctl (about 300 ms at 5×).
+
+Run live on 2026-11-16 with `FC.SDK.Diagnostics pan`, whose P5 sends a verified pan 0.3 s after an
+unverified one to a target no other pan visits, so that only the landing can show it; builds
+alternated. On an R6 over PTP/IP P5 was right 20 times in 20, against 18 in 20 before, whose 2
+misses returned the first pan's position (329 and 2021 ms). On a 6D over WPD raw ioctl and over
+PTP/IP, and on an R6 over WPD raw ioctl, it was right every time either way (40 calls per build).
+Wherever it was logged, every 5× pan of the other checks returned where the body landed, with both
+builds. An earlier sitting on a slower link, aimed at the centre, gave 20 in 20 against 12 in 20.
+
+**An R6 drops a pan sent too soon after zooming out from 5× to 1×.** The pan answers `OK` either
+way. Measured on 2026-11-18 (firmware 1.7.0) with `FC.SDK.Diagnostics zoompan` (issue #46), times
+running from the zoom's call. Both commands pass the session gate that the event pump also takes
+every 200 ms, so a pan can wait behind a `GetEvent` and go out later than it was called:
+
+| R6, 5× → 1× | timed at | none landed | some landed | all landed |
+|---|---|---|---|---|
+| WPD raw ioctl, 3 runs | the pan's call | 8–31 ms (0 of 21) | 33–60 ms (19 of 58) | 63–119 ms (65 of 65) |
+| PTP/IP, 2 runs | the pan's call | 11–50 ms (0 of 32) | 53–74 ms (20 of 31) | 76–128 ms (57 of 57) |
+| WPD raw ioctl, 1 run | the pan's answer | 10–54 ms (0 of 17) | 55–66 ms (3 of 9) | 68–125 ms (34 of 34) |
+| PTP/IP, 1 run | the pan's answer | 18–64 ms (0 of 19) | none | 67–143 ms (41 of 41) |
+
+The answer bounds when the pan went out, and timed there the middle column all but goes. In the
+two runs that timed both, every pan that landed in the run's own middle column by call time
+(34–59 ms over WPD raw ioctl, 55–57 ms over PTP/IP) had waited 10–30 ms for its answer (6 of 6). The same pan after a zoom from 1× to 1× landed 120 times in 120 on each
+link. Over PTP/IP "not landed" means not seen within the 6 s watch: 2 landings in 240 trials showed
+only in the next trial's start read. Neither the target nor the order of the trials made a
+difference that recurred. A 6D lands it 4 of 4 at 3–4 ms (#30). To rerun the table:
+`zoompan --pairs 5:1 1:1 --delays 0 20 30 40 50 60 70 80 90 100 --rounds 3`, adding
+`--watch-ms 6000 --transport wifi:<host>` over PTP/IP.
+
+Zoom with `verify`, which waits for the 1× frame, before panning; `pan` does, and on an R6 over WPD
+raw ioctl a pan sent right after such a zoom from 5× landed 20 times in 20.
 
 That last row of the pan table above cost a whole measurement pass. Asking for "the far corner" with a big number such as
 9999 moves nothing at all, and since the previous position is still reported it looks exactly like a
@@ -173,7 +216,7 @@ and watching which tracked:
 | **8** | `count, state, 1, x, y, w, h` | **the AF frame**; state 16 at rest, 17 while focus is achieved |
 | **7** | `1` / `2` | **AF busy**: 2 while the body drives AF |
 | **17** | 4096 bytes | **exposure histogram** — 4 channels × 256 bins × uint32, decoded and confirmed |
-| 10 | `0x6A70974B, …` | a Unix timestamp and a counter |
+| **10** | `seconds, ms` | **when the body made the frame**: its own wall clock in local time, counted like a Unix time, then 0–999 ms (issue #30) |
 | 0xFFFFFFFF | 32–56 bytes | frame header |
 | 12 | `0` | not identified (a 6D sends it, an R6 does not) |
 
@@ -258,7 +301,8 @@ Measured on an EOS R6 and an EOS 6D with three lenses and a bare mount each (iss
   6D sends `"35mm"`, and writes the same empty name into its own CR3s. Read as a string that is `""`,
   so the name-based answer was "no lens" for a lens the R6 autofocuses with. A leading 0 is also how
   both bodies mark the name of a lens that was taken off: a bare 6D holds the previous lens's name
-  with its first byte zeroed, a bare R6 a 0 and then 62 bytes that are not text. So `GetLensNameAsync` skips one leading 0 when the lens status says a
+  with its first byte zeroed, and a bare R6 non-text bytes behind the 0 that are not the old name
+  (the same over repeat reads in a day, different another day; issue #28). So `GetLensNameAsync` skips one leading 0 when the lens status says a
   lens is fitted, and only then.
 - **The focus mode is not enough either, and its bare-mount reading has changed.** On 2026-08-03 a
   bare 6D read `OneShot` (EF50mm f/1.8 STM taken off, firmware as shipped). On 2026-11-14 a bare 6D

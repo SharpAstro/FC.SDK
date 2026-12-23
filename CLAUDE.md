@@ -50,7 +50,7 @@ still reopens the device on a second call.
 
 - **`CanonCamera`** — Entry point. Static factories: `ConnectUsb`, `ConnectWifi`, `ConnectWpd`, `ConnectWpdIoctl`. Async session/capture/live-view/property methods. Event handlers (`PropertyChanged`, `ObjectAdded`, `StateChanged`) are subscribed for the object's whole lifetime, not just while the poller runs, because the open-session drain and property reads also pull events. Diagnostics: `DumpPropertiesAsync`, `SupportedOperations`, `GetRawPropertyAsync`/`SetRawPropertyAsync`, `GetAllowedValuesAsync`, `CreateDeviceReportAsync`.
 
-- **`CanonDeviceReport`** — the one artefact to ask a bug reporter for. Markdown: model, transport, every advertised operation, every announced property with its allowed values, and the **decoded Custom Function block in wire order with menu numbers**. That last part is the whole point — a reporter cannot know wire ids, but can read menu numbers off their own camera, and `CanonCustomFunctionBlock.Entries` preserves the order that maps between them. It also refuses to be trusted on a weak battery: a body reporting `0xD111` level 0 (libgphoto2's "low") gets a loud warning, and level 1 a milder note. The scale is not linear and 1 means half charged (see `CanonBattery`), but at level 1 a 450D has been seen to drop live view mid-stream and announce dial movements nobody made. (It does *not* stop capturing — that symptom turned out to be mirror lockup; see the Testing section.)
+- **`CanonDeviceReport`** — the one artefact to ask a bug reporter for. Markdown: model, transport, every advertised operation, every announced property with its allowed values, and the **decoded Custom Function block in wire order with menu numbers**. On a 450D that order maps straight to the camera's own menu numbers, so a reporter could name every entry from their camera; on a 6D it does within the one group the body sends (menu I, II, III come as wire groups 1, 3, 4); on an EOS R6 it does not (an R6 lists entries in id order), and the report says so — there a second report after changing one item, or a `watch` run, is what names an id. It also refuses to be trusted on a weak battery: a body reporting `0xD111` level 0 (libgphoto2's "low") gets a loud warning, and level 1 a milder note. The scale is not linear and 1 means half charged (see `CanonBattery`), but at level 1 a 450D has been seen to drop live view mid-stream and announce dial movements nobody made. (It does *not* stop capturing — that symptom turned out to be mirror lockup; see the Testing section.)
 
 ## What is still missing vs EDSDK
 
@@ -80,8 +80,12 @@ Full write-up in **`docs/canon-live-view-zoom.md`**. Three things that are easy 
   was asked for. **But 18 is the origin of the image sent plus the size of the area shown, and at
   10× the JPEG is still the 5× image**, so 18 reads the 5× origin with the 10× size. Where the
   magnifier (and so a pan) actually is, at every magnification 1× included, is record 13.
-  `GetLiveViewFrameAndInfoAsync` decodes 4, 7, 8, 13, 14 and 18 from the same envelope as the
-  frame; panning is exact and silently clamped, and record 13 reports where it landed.
+  `GetLiveViewFrameAndInfoAsync` decodes 4, 7, 8, 10, 13, 14 and 18 from the same envelope as the
+  frame; panning is exact and silently clamped, and record 13 reports where it landed. Record 10
+  is when the body made the frame, and `SetEvfZoomPositionAsync` settles only on frames made after
+  its command: an R6 over PTP/IP hands out frames up to 2.7 s late, 9.6 s on a congested link
+  (issue #30). A pan sent within the body's own delay after an unverified one can still settle on
+  that pan's landing, which the body makes after the command.
 
 **Allowed values are what you may *write*, not what a property can *report*.** `Evf_AFMode`/`AFMode`
 (0xD108) follows the lens's own AF/MF switch and reads `ManualFocus` when it is at MF — a value
@@ -95,7 +99,8 @@ cases an AF command answers `OK` and moves nothing.
 2026-11-14), read raw and carried as `CanonFocusState.LensPresent`; the name decides only on a body
 that does not report it. The name alone fails: an R6 sends a Sigma 35mm F1.4 Art's name as
 `00 "35mm"` (a 6D sends `"35mm"`), and a leading 0 is also how both bodies mark the name of a lens
-that came off: a 6D with the old name still behind it, an R6 with 62 bytes that are not text. So `GetLensNameAsync` skips one leading 0 only
+that came off: a 6D keeps the old name behind it, an R6 62 non-text bytes that are not the old name
+(2026-11-15). So `GetLensNameAsync` skips one leading 0 only
 when the status says a lens is fitted (`CanonLens`, `CanonLensTests`). The focus mode fails too: a
 bare mount read `OneShot` on a 6D on 2026-08-03 and `ManualFocus` on a 6D and an R6 on 2026-11-14,
 cause not found. Both readings follow a lens change only while events are drained.
@@ -214,8 +219,10 @@ allowed-value list got that one wrong.
   position still delivers image record 1. Record 9 presumably needs actual movie *recording*, which we
   cannot start (`Record`, 0x510, has no PTP pairing in EDSDK's table either). Corrected accordingly.
 - Movie position also narrows `Tv` (52 values down to 22) and `ISOSpeed`, moves `MeteringMode` 4 → 5,
-  empties `AFMode`'s allowed list, and changes the C.Fn block size at 0xD1A0 from 156 to 188 bytes.
-  All consequences of the lever rather than indicators of it.
+  and empties `AFMode`'s allowed list. All consequences of the lever rather than indicators of it.
+  (This used to add that the lever changes the C.Fn block at 0xD1A0 from 156 to 188 bytes. A 6D sends
+  only the C.Fn group its menu last showed, and 188 bytes is its group 3, so that was most likely the
+  body showing another group; see `docs/canon-custom-functions.md`.)
 
 ## Mirror-lockup capture, and why its cleanup is the caller's job
 
@@ -306,7 +313,8 @@ All PTP property codes MUST be verified against [libgphoto2 ptp.h](https://githu
 | 0xD11C | SaveTo | Capture destination |
 | 0xD120 | ImageQuality | libgphoto2 `ImageFormat`: a structure, read it with `GetImageFormatAsync` (`CanonImageFormat`). 0xD121/0xD122 (`ImageFormatCF`/`SD`) carry the same layout |
 | 0xD138 | *(unmapped)* | libgphoto2 `AEModeDial`: the physical mode dial. EOS R6: Tv 1, Av 2, M 3, B 4, C1 7. Read it with `GetRawPropertyAsync`; `AEModeSelect` is not mapped to it because the pairing is inferred, not extracted |
-| 0xD21C | *(unmapped)* | libgphoto2 `BatteryInfoEx` (not `BatteryInfo`, 0xD1A6): `[count][percent]…`, behind `BatteryLevelPercent` on EOS bodies |
+| 0xD21C | *(unmapped)* | libgphoto2 `BatteryInfoEx` (not `BatteryInfo`, 0xD1A6): `[count][percent]…`, behind `BatteryLevelPercent` on EOS bodies; the last measurement, not a live figure |
+| 0xD1A6 | *(unmapped)* | libgphoto2 `BatteryInfo`: `[size][percent]`, 8 zero bytes, the battery model. **Reading it makes an R6 measure** and re-send 0xD21C; `ReadBatteryLevelPercentAsync` reads it (#57) |
 | 0xD13A | MirrorUpSetting | MLU on/off |
 | 0xD178 | NoiseReduction | High ISO NR |
 | 0xD1AB | TempStatus | Sensor/body temperature |
@@ -332,9 +340,22 @@ and the whole 0xD180–0xD1A0 range is absent from EDSDK's own property table).
 - **Which settings live here is per-model AND per-setting.** From the manuals: a 450D keeps long-exposure
   NR, high-ISO NR and mirror lockup as C.Fn; a 6D has all three as ordinary properties; a 200D II has
   the NR pair as properties but mirror lockup still as C.Fn-5. Do not assume they move together.
-- **Extending to a new body needs a menu number, not a raw id.** Group order and entry order match the
-  camera's own C.Fn menu (verified item-for-item on a 450D), so a reporter can dump the block — the
-  viewer's C.Fn action already logs it — and say which menu number does what.
+- **Extending to a new body needs a measurement, not a dump.** On a 450D group order and entry order
+  match the camera's own C.Fn menu (verified item-for-item), so a dump plus menu numbers was enough.
+  **Not on an EOS R6** (corrected 2026-11-17). A 6D's groups and entries follow its menu too, but it
+  sends menu I, II, III as wire groups 1, 3, 4; an EOS R6 mixes menu groups inside one wire group
+  and lists entries in ascending id order. Both send one group at a time. Map a body by changing each item on it with `FC.SDK.Diagnostics watch`
+  or `cfnwalk` running, as the R6 table in `CanonCustomFunctionCatalog` was.
+- **An R6 stores both increment items in `0x0101`**, holding whichever was set last (0 = 1/3, 1 = 1/2,
+  2 = 1-stop), so the block cannot report both; the Tv and ISO allowed lists can, until
+  something writes `0x0101`: a write moves the Av/Tv lists to the written step while the body can stay
+  where it was (written 1 from 1/3: half-stop lists, a dial still stepping in thirds, 2026-11-17).
+  Do not write it. Eleven R6 items take a
+  C.Fn write the body's menu then shows, `0x0711` (release without a lens) among them; `0x0706` and
+  `0x0106` refuse every write tried. The two ranges take writes too, but only values on the menu's
+  own scale display: the menu offers whole stops only, at either increment, and a third-stop limit
+  was stored and drawn as nonsense. Its range items
+  (`0x010C`, `0x010D`) are words of APEX × 768, and `0x0106` holds the bracketed-shot count itself.
 - **Verify writes with a fresh read-back** (request 0xD1A0 → drain, bypassing the cache) after a ~2.5 s window —
   a response code alone proves nothing on a body that also ACKs phantom property writes. `SetMirrorLockupAsync`
   returns `OperationRefused` when the camera kept its old value.
@@ -478,7 +499,22 @@ reads 0 at rest and the rule is "what it shows now, plus the host"; a caller who
 button during live view must ask for `TFT | PC`. That is n=1 with a control either side, and the
 default has not been changed on it. An earlier run saw a stop fail to restore after a body press
 at `TFT | PC`; it did not recur here (the stop put back 0) and the likeliest cause was a button
-still held. **Not re-measured on an R6 at all**: that is with the issue's reporter.
+still held.
+
+**An R6 answers the same way**, measured with the same script (firmware 1.7.0): on 2026-11-13 in
+the viewer over WPD COM, once with the shutter button and once with the wired remote (issue #21),
+and on 2026-11-18 from the console over WPD raw ioctl with the shutter button (issue #46). The
+remote run and the 2026-11-18 run reworded only its prompts, for the remote and for a body whose own
+screen shows the scene at rest:
+
+| R6, at rest `1` | reads | shutter button (2 runs) | wired remote (1 run) | rear screen shows live view |
+|---|---|---|---|---|
+| live view off (control) | `1` | released | released | |
+| live view, `PC` | `2` | **nothing in 10 s** | **nothing in 10 s** | no |
+| live view, `TFT \| PC` | `3` | released | released | yes |
+
+Every stop put back `1`, after a press at `TFT | PC` too. A default start writes the same `3` as
+`TFT | PC`; no press was tried during one.
 
 **Both outputs are reachable from every front end.** A script writes `start-liveview` for the
 default or `start-liveview EvfOutputDevice.TFT | EvfOutputDevice.PC` (any mask) for an explicit one.
@@ -513,11 +549,17 @@ the body and diffing `DumpPropertiesAsync` / `GetRawPropertyBytesAsync` before a
 - **Image quality is a structure** (0xD120–0xD122, same bytes in all three whatever the two card slots say), decoded
   by `CanonImageFormat` and pinned in `ImageFormatTests`. HEIF (with HDR PQ on) is type 8, which libgphoto2 does not
   list. Some readings carry trailing bytes after the last entry.
-- **Battery**: 0x5001 is refused; `BatteryInfoEx` (0xD21C) carries the exact percentage of the body's "Battery info"
-  menu (8, 94 and 96 % checked, LP-E6N and LP-E6NH), and `BatteryPower` (0xD111) steps 2 → 4 → 1 → 5 → 0 as bars go
+- **Battery**: 0x5001 is refused; `BatteryInfoEx` (0xD21C) carries the percentage of the body's last measurement,
+  which matches its "Battery info" menu (8, 94 and 96 % checked, LP-E6N and LP-E6NH) when fresh. **It is not fresh
+  for long**: the body measures when something reads `BatteryInfo` (0xD1A6) and not otherwise, so 0xD21C stood at 99 %
+  for 65 minutes of live view while the battery went to 67, and a 0x9127 request, AF, a capture or a new session did
+  not move it (issue #57, firmware 1.9.0). A read of 0xD1A6 is a read with a side effect, so only
+  `ReadBatteryLevelPercentAsync` does it; `BatteryLevelPercent` stays the last known figure. And `BatteryPower` (0xD111) steps 2 → 4 → 1 → 5 → 0 as bars go
   from four to one and then low — libgphoto2's 100/75/50/25/low. That is why `CanonDeviceReport` no longer calls
   level 1 "nearly flat". See `CanonBattery`. **A 6D is the other way round**: no 0xD21C (nor 0xD1A6), and 0x5001
-  answers a coarse 100 while the menu shows 88 %, so `BatteryLevelPercent` prefers 0xD21C when a body has both.
+  answers a coarse 100 while the menu shows 88 %, so `BatteryLevelPercent` prefers 0xD21C when a body has both. A 6D's
+  0x5001 asked for again mid-session is fresh (100 to 75 after 38 minutes of live view, #57), which is what
+  `ReadBatteryLevelPercentAsync` does on a body without 0xD1A6.
 - **Pulling the cable is invisible to the cache.** A property read still answers OK from it; the first real
   transaction (`GetEvent`, `DumpPropertiesAsync`) throws `IOException` "WPD ioctl failed with Win32 error 995", and
   the body leaves `EnumerateWpdCameras` within 5 s. The event pump now stops on that exception and raises
@@ -957,7 +999,7 @@ explanations and the tempting one is wrong more often than not:
   loudly only at level 0 and adds a milder note at level 1 (libgphoto2 reads 1 as half charged, see
   "EOS R6 over WPD"), and that note is still worth heeding — just do not let it end the investigation.
 
-Test targets so far: Canon EOS 6D (USB VID=0x04A9, PID=0x3215, WiFi AP at 192.168.0.1) and
+Test targets so far: Canon EOS 6D (USB VID=0x04A9, PID=0x3250, WiFi AP at 192.168.0.1) and
 EOS 450D (USB PID=0x3145) — the 450D is the body most of the WPD, live-view, C.Fn and raw-ioctl
 findings were verified on, and being DIGIC III it is the strictest of the three. EOS R6 (DIGIC X,
 USB PID=0x32F5) is verified over WPD raw ioctl: see "EOS R6 over WPD" above. It is also verified over

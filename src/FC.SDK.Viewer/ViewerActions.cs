@@ -343,6 +343,8 @@ public sealed partial class ViewerActions(
             state.SerialNumber = null;
             state.Readings.Clear();
             state.RawProperties = [];
+            state.CustomFunctions = [];
+            state.CfnTrial = null;
             state.StatusMessage = "Disconnected.";
         }
     }
@@ -368,7 +370,8 @@ public sealed partial class ViewerActions(
         state.RemoteMode = remoteMode;
         state.Model = camera.Model;
         state.SerialNumber = camera.SerialNumber;
-        state.BatteryPercent = camera.BatteryLevelPercent;
+        // Measured, not the session-open figure: an R6 re-sends a stale one there (issue #57).
+        state.BatteryPercent = (await camera.ReadBatteryLevelPercentAsync(ct)).Percent ?? camera.BatteryLevelPercent;
         state.SupportedOperations = camera.SupportedOperations;
 
         _logger.LogInformation("Model={Model} Serial={Serial} Battery={Battery}%",
@@ -441,6 +444,8 @@ public sealed partial class ViewerActions(
         _logger.LogInformation("CloseSession = {Error}", err);
         state.SessionOpen = false;
         state.RemoteMode = false;
+        state.CustomFunctions = [];
+        state.CfnTrial = null;
         state.StatusMessage = $"Session closed ({err}).";
     });
 
@@ -513,7 +518,7 @@ public sealed partial class ViewerActions(
         await ApplyCustomFunctionFallbacksAsync(camera, ct);
 
         state.RawProperties = await camera.DumpPropertiesAsync(ct);
-        state.BatteryPercent = camera.BatteryLevelPercent;
+        state.BatteryPercent = (await camera.ReadBatteryLevelPercentAsync(ct)).Percent ?? camera.BatteryLevelPercent;
         state.StatusMessage = $"Read {ok} properties, {failed} unavailable; {state.RawProperties.Count} in the event cache.";
         _logger.LogInformation("Property sweep: {Ok} readable, {Failed} unavailable, {Cached} codes in cache",
             ok, failed, state.RawProperties.Count);
@@ -887,8 +892,9 @@ public sealed partial class ViewerActions(
     /// <remarks>
     /// The PTP log answers "what happened"; this answers "what is this camera", which is the part
     /// nobody here can determine for a body they do not own — advertised operations, announced
-    /// properties, and the Custom Function block decoded in wire order so its entries line up with
-    /// the numbers on the reporter's own C.Fn menu. See <see cref="CanonDeviceReport"/>.
+    /// properties, and the Custom Function block decoded in wire order, which on a 450D lines up with
+    /// the numbers on the reporter's own C.Fn menu (on a 6D within the one group it sends; not on an
+    /// R6). See <see cref="CanonDeviceReport"/>.
     /// </remarks>
     public void SaveDeviceReport() => Enqueue("Save device report", async ct =>
     {
@@ -1418,6 +1424,109 @@ public sealed partial class ViewerActions(
         // Far too chatty for the info level — the camera re-announces dozens of properties per second
         // while live view runs — but invaluable at debug level in the log file.
         _logger.LogDebug("PropertyChanged: {PropertyId} = 0x{Value:X}", e.PropertyId, e.Value);
+
+        // The camera announces 0xD1A0 whenever its menu shows another C.Fn group or the operator
+        // changes an item, so the panel follows the camera's own screen. Read from the cache the
+        // event just filled: re-requesting here would make the camera announce it again.
+        if (e.PtpCode == 0xD1A0 && sender is CanonCamera camera)
+        {
+            _ = Task.Run(async () =>
+            {
+                var (err, block) = await camera.GetCustomFunctionBlockAsync();
+                if (err is EdsError.OK && block is not null)
+                {
+                    state.CustomFunctions = block.Entries;
+                    state.Invalidate();
+                }
+            });
+        }
+    }
+
+    // --- Custom Functions, checked against the camera's own menu ---
+
+    /// <summary>Reads the C.Fn block afresh into <see cref="ViewerState.CustomFunctions"/>.</summary>
+    public void RefreshCustomFunctions() => Enqueue("Read C.Fn", async ct =>
+    {
+        if (state.Camera is not { } camera) return;
+        var (err, block) = await camera.GetCustomFunctionBlockAsync(refresh: true, ct);
+        if (err is EdsError.OK && block is not null) state.CustomFunctions = block.Entries;
+        else state.StatusMessage = $"C.Fn block: {err}";
+    });
+
+    /// <summary>
+    /// Writes one C.Fn value so the operator can check the camera's menu shows what
+    /// <paramref name="shown"/> says. The previous value is kept and written back by
+    /// <see cref="AnswerCustomFunction"/>.
+    /// </summary>
+    public void TryCustomFunction(CanonCustomFunctionInfo info, uint value, string shown)
+    {
+        // Refused before it is queued, so a press that cannot write does not take the action gate. No button reaches
+        // this today (an unwritable row has no steps and is not a mask), so it is a guard. The reason is the note
+        // under the row, which is some 400 characters: the one-line status bar points at it and does not repeat it.
+        if (!info.Writable)
+        {
+            state.StatusMessage = $"{info.MenuLabel} is not written from here, see the note under it.";
+            return;
+        }
+
+        Enqueue($"C.Fn {info.MenuLabel} = {value}", async ct =>
+        {
+            if (state.Camera is not { } camera || state.CfnTrial is not null) return;
+            var (err, block) = await camera.GetCustomFunctionBlockAsync(refresh: true, ct);
+            if (err is not EdsError.OK || block?.Entries.FirstOrDefault(e => e.FunctionId == info.FunctionId) is not { MenuNumber: > 0 } entry)
+            {
+                state.StatusMessage = $"{info.MenuLabel} is not in the block the camera sent: open its group on the camera.";
+                return;
+            }
+
+            var previous = entry.Values[info.Word];
+            var (kept, readBack) = await WriteCustomFunctionAsync(camera, block, info, value, ct);
+            state.CfnTrial = new CustomFunctionTrial(info.FunctionId, info.Word, previous, value, kept, shown);
+            _logger.LogInformation("C.Fn {Label} 0x{Id:X4}: wrote {Value} ({Shown}), read back {ReadBack}{Kept}",
+                info.MenuLabel, info.FunctionId, value, shown, readBack?.ToString() ?? "nothing",
+                kept ? "" : ": the camera KEPT its old value");
+            state.StatusMessage = kept
+                ? $"{info.MenuLabel}: reopen it on the camera. Does it show \"{shown}\"?"
+                : $"{info.MenuLabel}: the camera kept its old value. This body may not take this write.";
+        });
+    }
+
+    /// <summary>Records whether the camera's menu showed the trial value, then writes the previous one back.</summary>
+    public void AnswerCustomFunction(bool matches) => Enqueue("C.Fn answer", async ct =>
+    {
+        if (state.Camera is not { } camera || state.CfnTrial is not { } trial) return;
+        var info = CanonCustomFunctionCatalog.Describe(camera.Model, trial.FunctionId);
+        var label = info?.MenuLabel ?? $"0x{trial.FunctionId:X4}";
+        _logger.LogInformation("C.Fn {Label} 0x{Id:X4} = {Value} (\"{Shown}\"): operator says the camera {Verdict}",
+            label, trial.FunctionId, trial.Written, trial.Shown,
+            !trial.Kept ? "was not asked (the write did not take)" : matches ? "SHOWS it" : "does NOT show it");
+
+        var (err, block) = await camera.GetCustomFunctionBlockAsync(refresh: true, ct);
+        var restored = err is EdsError.OK && block is not null && info is not null
+            && (await WriteCustomFunctionAsync(camera, block, info, trial.Previous, ct)).Kept;
+        _logger.LogInformation("C.Fn {Label}: restored {Previous}: {Result}", label, trial.Previous, restored ? "kept" : "NOT restored, set it by hand");
+        state.StatusMessage = restored
+            ? $"{label}: recorded \"{(matches ? "matches" : "does not match")}\" and put back {trial.Previous}."
+            : $"{label}: recorded, but putting back {trial.Previous} did not take. Set it on the camera.";
+        state.CfnTrial = null;
+    });
+
+    private async Task<(bool Kept, uint? ReadBack)> WriteCustomFunctionAsync(
+        CanonCamera camera, CanonCustomFunctionBlock block, CanonCustomFunctionInfo info, uint value, CancellationToken ct)
+    {
+        if (!block.SetValue(info.FunctionId, info.Word, value)) return (false, null);
+        var err = await camera.SetCustomFunctionBlockAsync(block, ct);
+        if (err is not EdsError.OK) { _logger.LogWarning("C.Fn write answered {Error}", err); return (false, null); }
+
+        // A body echoes a written value before deciding whether to keep it, so wait out that window
+        // and read afresh; the response code proves nothing on these bodies.
+        await Task.Delay(TimeSpan.FromMilliseconds(2500), _time, ct);
+        var (readErr, after) = await camera.GetCustomFunctionBlockAsync(refresh: true, ct);
+        if (readErr is not EdsError.OK || after is null) return (false, null);
+        state.CustomFunctions = after.Entries;
+        var entry = after.Entries.FirstOrDefault(e => e.FunctionId == info.FunctionId);
+        var back = entry.MenuNumber > 0 ? entry.Values[info.Word] : (uint?)null;
+        return (back == value, back);
     }
 
     private void OnStateChanged(object? sender, CanonStateChangedEventArgs e)

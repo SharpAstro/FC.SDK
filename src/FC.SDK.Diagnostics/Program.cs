@@ -73,7 +73,71 @@ var ptpReleaseOpt = new Option<bool>("--ptp-release")
 var avOpt = new Option<EdsAv>("--av") { Description = "Aperture.", DefaultValueFactory = _ => EdsAv.Av_5_6 , HelpName = "aperture" };
 var tvOpt = new Option<EdsTv>("--tv") { Description = "Shutter speed.", DefaultValueFactory = _ => EdsTv.Tv_1_125 , HelpName = "shutter" };
 var roundsOpt = new Option<int>("--rounds") { Description = "How many times to run each pan.", DefaultValueFactory = _ => 3 };
+var secondsOpt = new Option<int>("--seconds")
+{
+    Description = "Stop after this many seconds. 0, the default, runs until Enter (or Ctrl+C).",
+    DefaultValueFactory = _ => 0,
+};
+var firstRowOpt = new Option<int>("--first") { Description = "First row of the body's C.Fn table (1-based).", DefaultValueFactory = _ => 1 };
+var rowsOpt = new Option<int>("--rows") { Description = "How many rows of the C.Fn table; 0, the default, goes to the end.", DefaultValueFactory = _ => 0 };
+var cfnValueOpt = new Option<uint?>("--value")
+{
+    Description = "Write this value (decimal, or hex with 0x) instead of each item's own trial.",
+    CustomParser = r => r.Tokens[0].Value is var v && v.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
+        ? uint.Parse(v[2..], NumberStyles.HexNumber, CultureInfo.InvariantCulture)
+        : uint.Parse(v, CultureInfo.InvariantCulture),
+};
+var cfnUnwritableOpt = new Option<bool>("--include-unwritable")
+{
+    Description = "Also write the items the catalog marks as not writable (an R6's shared 0x0101), which a write is known to leave inconsistent.",
+};
+var cfnWordOpt = new Option<int?>("--word")
+{
+    Description = "With --value: the word of the entry to write (a range limit is word 0 or 1). Default: the catalog's.",
+};
 var isoOpt = new Option<EdsISOSpeed>("--iso") { Description = "ISO.", DefaultValueFactory = _ => EdsISOSpeed.ISO_400 , HelpName = "iso" };
+
+// zoompan's knobs. The defaults are the run of issue #30; narrowing the R6's zoom-out drop (#46) takes
+// delays under 100 ms, the 5x->1x pair beside its 1x->1x control, and a longer watch over PTP/IP.
+var delaysOpt = new Option<int[]>("--delays")
+{
+    Description = "Milliseconds from the zoom's answer to the pan, e.g. 20 40 60 80 100.",
+    AllowMultipleArgumentsPerToken = true,
+    DefaultValueFactory = _ => [0, 100, 300, 1000],
+};
+delaysOpt.Validators.Add(result =>
+{
+    if (result.GetValueOrDefault<int[]>() is { } delays && delays.Any(ms => ms < 0))
+        result.AddError("--delays takes milliseconds of 0 or more.");
+});
+var pairsOpt = new Option<(uint From, uint To)[]>("--pairs")
+{
+    Description = "Zoom changes to try, as from:to, e.g. 5:1 1:1. The default is 5:1 1:5 1:1 5:5.",
+    AllowMultipleArgumentsPerToken = true,
+    DefaultValueFactory = _ => [(5, 1), (1, 5), (1, 1), (5, 5)],
+    CustomParser = r =>
+    {
+        var pairs = new List<(uint, uint)>();
+        foreach (var token in r.Tokens)
+            if (token.Value.Split(':') is [var f, var t]
+                && uint.TryParse(f, CultureInfo.InvariantCulture, out var from)
+                && uint.TryParse(t, CultureInfo.InvariantCulture, out var to))
+                pairs.Add((from, to));
+            else
+                r.AddError($"--pairs takes from:to, e.g. 5:1, not '{token.Value}'.");
+        return [.. pairs];
+    },
+};
+var watchMsOpt = new Option<int>("--watch-ms")
+{
+    Description = "Milliseconds to watch record 13 after each pan. Over PTP/IP an R6 frame can arrive seconds late (#30): give it more.",
+    DefaultValueFactory = _ => 2500,
+};
+watchMsOpt.Validators.Add(result =>
+{
+    if (result.GetValueOrDefault<int>() <= 0)
+        result.AddError("--watch-ms takes milliseconds above 0.");
+});
 
 // Which link to the body. WPD is the default and what every experiment was first measured over;
 // `wifi:<host>` runs the same experiment over PTP/IP, so a finding made on one link can be re-asked
@@ -110,7 +174,9 @@ hostOpt.Recursive = releaseOpt.Recursive = transportOpt.Recursive = true;
     ("evf",      "String properties, live-view zoom / pan / autofocus, envelope record dump.", []),
     ("evfout",   "Evf_OutputDevice across live-view start and stop: restored? Body controls alive? (#21)", [shootOpt, ptpReleaseOpt]),
     ("zoom",     "Why a zoom is ignored: sweep factors and LV AF systems against the zoom rect.", []),
-    ("pan",      "SetEvfZoomPositionAsync at 1x and 5x: timed, judged on record 13, numbered checks (#21).", [roundsOpt]),
+    ("zoompan",  "Is a 0x9159 sent just after a 0x9158 zoom change dropped? Zoom pair x delay x target, judged on record 13.", [roundsOpt, pairsOpt, delaysOpt, watchMsOpt]),
+    ("pan",      "SetEvfZoomPositionAsync at 1x and 5x: timed, judged on record 13, numbered checks (#21); P5, a verified pan 0.3 s after a raw one, and C1/C5, the centring after a verified zoom (#30).", [roundsOpt]),
+    ("rec10",    "Record 10 across every frame, at rest and across raw 0x9159 pans with their send times (#30).", [roundsOpt]),
     ("zoompix",  "Visual proof of magnification and panning — writes JPEGs to compare.", [avOpt, tvOpt, isoOpt]),
     ("lens",     "Dump the lens / focus properties. Run with no lens, lens at AF, lens at MF and diff.", []),
     ("press",    "0x9128's two parameters: press stage x AF/MF, judged on delivered files.", [avOpt, tvOpt, isoOpt, cappedOpt]),
@@ -119,6 +185,9 @@ hostOpt.Recursive = releaseOpt.Recursive = transportOpt.Recursive = true;
     ("power",    "Is AutoPowerOff (0xD114) writable, or was its DeviceBusy just a no-op write?", []),
     ("mlushot",  "TakePictureWithMirrorLockupAsync: does it deliver, and does it restore what it changed?", []),
     ("movie",    "Is the still/movie lever readable? Dump every property + LV record types; run per position.", [tagOpt, shootOpt]),
+    ("watch",    "Hold a session open and print every change the body announces, C.Fn entries diffed. Changes nothing.", [secondsOpt]),
+    ("cfnmenu",  "C.Fn writes on any body the catalog knows: write a value, draw the menu it should give, ask the operator; then restore.", [firstRowOpt, rowsOpt, cfnValueOpt, cfnWordOpt, cfnUnwritableOpt]),
+    ("cfnwalk",  "R6 C.Fn: step through every value in menu order, the operator sets it, incoming data filed per step. Changes nothing.", [firstRowOpt, rowsOpt]),
 ];
 
 string? mode = null;
@@ -288,6 +357,111 @@ if (cameraScript is not null)
     Log($"======== {file.Name}: {result.Summary} ========");
     Log($"Transcript: {transcript}");
     return result.Succeeded ? 0 : 1;
+}
+
+if (mode is "cfnmenu")
+{
+    // Writes C.Fn values and restores them; sets nothing else up (no capture destination, no drive).
+    Log($"Model: {camera.Model}  Serial: {camera.SerialNumber}  Battery: {camera.BatteryLevelPercent}%");
+    try
+    {
+        return await CfnMenu.RunAsync(camera, Log, time, Path.Combine(outDir, "cfnmenu.txt"), parse.GetValue(firstRowOpt), parse.GetValue(rowsOpt), parse.GetValue(cfnValueOpt), parse.GetValue(cfnWordOpt), parse.GetValue(cfnUnwritableOpt));
+    }
+    finally
+    {
+        await camera.StopEventPollingAsync();
+        Log($"CloseSession = {await camera.CloseSessionAsync()}");
+        await camera.DisposeAsync();
+    }
+}
+
+if (mode is "cfnwalk")
+{
+    // Writes nothing: the operator changes the menu, the walk files what the body announces.
+    Log($"Model: {camera.Model}  Serial: {camera.SerialNumber}  Battery: {camera.BatteryLevelPercent}%");
+    try
+    {
+        return await CfnWalk.RunAsync(camera, Log, time, outDir, parse.GetValue(firstRowOpt), parse.GetValue(rowsOpt));
+    }
+    finally
+    {
+        await camera.StopEventPollingAsync();
+        Log($"CloseSession = {await camera.CloseSessionAsync()}");
+        await camera.DisposeAsync();
+    }
+}
+
+if (mode is "watch")
+{
+    // The "change it on the body, see what moves" method (the lens AF/MF switch, the movie lever)
+    // without unplugging: inside our session remote mode is on, so the body's own buttons and menus
+    // work, where with only Windows' driver attached a 6D answers every button with "busy". Nothing is
+    // set up and nothing is written; the session is the whole point.
+    Log($"Model: {camera.Model}  Serial: {camera.SerialNumber}  Battery: {camera.BatteryLevelPercent}%");
+    var watchSeconds = parse.GetValue(secondsOpt);
+    Log(watchSeconds > 0
+        ? $"Watching for {watchSeconds} s. Change things on the body now."
+        : "Watching. Change things on the body now; press Enter here to stop.");
+
+    camera.PropertyChanged += (_, e) =>
+    {
+        var name = e.IsMapped ? e.PropertyId.ToString() : "(unmapped)";
+        Log($"  prop 0x{e.PtpCode:X4} {name,-24} = 0x{e.Value:X8} ({e.Value})");
+    };
+    camera.StateChanged += (_, e) => Log($"  state {e.EventType} param=0x{e.Param:X}");
+
+    static string Key(CanonCustomFunctionEntry e) => $"C.Fn {e.GroupId} #{e.MenuNumber} 0x{e.FunctionId:X4}";
+    Dictionary<string, string>? lastCfn = null;
+    string? lastCfnHex = null;
+    async Task DiffCfnAsync(string why)
+    {
+        var (cfnErr, block) = await camera.GetCustomFunctionBlockAsync(refresh: true);
+        if (cfnErr is not EdsError.OK || block is null) { Log($"  C.Fn block: {cfnErr}"); return; }
+        var now = block.Entries.ToDictionary(Key, e => string.Join(",", e.Values));
+        if (lastCfn is null)
+        {
+            Log($"  C.Fn block, {block.RawData.Length} bytes ({why}):");
+            foreach (var (k, v) in now) Log($"    {k} = {v}");
+        }
+        else
+        {
+            foreach (var (k, v) in now)
+                if (!lastCfn.TryGetValue(k, out var was)) Log($"  C.Fn NEW  {k} = {v}");
+                else if (was != v) Log($"  C.Fn CHANGED {k}: {was}  ->  {v}");
+            foreach (var k in lastCfn.Keys.Except(now.Keys)) Log($"  C.Fn GONE {k} (was {lastCfn[k]})");
+        }
+        // The block as received, whenever it differs from the last one: the decoded lines above are an
+        // interpretation, and these bytes are what a test fixture or a second opinion needs.
+        var hex = Convert.ToHexString(block.RawData);
+        if (hex != lastCfnHex) Log($"  C.Fn raw ({block.RawData.Length} bytes): {hex}");
+        lastCfnHex = hex;
+        lastCfn = now;
+    }
+
+    using var stop = watchSeconds > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(watchSeconds), time) : new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+    if (watchSeconds == 0 && !Console.IsInputRedirected)
+        _ = Task.Run(() => { Console.ReadLine(); stop.Cancel(); });
+
+    try
+    {
+        await DiffCfnAsync("at start");
+        // A menu change may or may not be announced on the event stream; re-asking every two seconds
+        // finds it either way, and the property lines above show which it was.
+        while (!stop.IsCancellationRequested)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(2), time, stop.Token); }
+            catch (OperationCanceledException) { break; }
+            await DiffCfnAsync("refresh");
+        }
+    }
+    finally
+    {
+        await camera.StopEventPollingAsync();
+        Log($"CloseSession = {await camera.CloseSessionAsync()}");
+        await camera.DisposeAsync();
+    }
+    return 0;
 }
 
 int failures = 0;
@@ -1681,14 +1855,16 @@ try
     {
         // SetEvfZoomPositionAsync with its default verify, timed, then judged on record 13 (the
         // magnifier) in a frame read after it returned. At 1x the settle used to wait on record 18,
-        // which does not move there, so every 1x pan ran the 3 s timeout out (issue #21). A check
-        // passes under 700 ms, the most any pan took over WPD on a 6D or an R6 (raw ioctl and COM).
-        // It is WPD's bound. Over PTP/IP a pan returns after a few frame fetches, and a fetch grows
-        // with the JPEG: on a 6D a lit scene (177 KB frames) took up to 787 ms where the same scene
-        // with the lens cap on (113 KB) stayed under 692 ms, and 999 ms was seen (issue #29). Record 13
-        // was exact in 180 of 180 of those pans, so over Wi-Fi a "slow" here is the scene, not a fault.
-        // Each target differs from the position before it: a frame from before the move then cannot
-        // pass for the landing.
+        // which does not move there, so every 1x pan ran the 3 s timeout out (issue #21). P1-P4 pass
+        // under 700 ms, the most any pan took over WPD on a 6D or an R6 (raw ioctl and COM). It is
+        // WPD's bound. Over PTP/IP a pan returns after a few frame fetches, and a fetch grows with the
+        // JPEG: on a 6D a lit scene (177 KB frames) took up to 787 ms where the same scene with the lens
+        // cap on (113 KB) stayed under 692 ms, and 999 ms was seen (issue #29). Record 13 was exact in
+        // 180 of 180 of those pans, so over Wi-Fi a "slow" here is the scene, not a fault. In P1-P4
+        // each target differs from the position before it, so a frame from before the move cannot
+        // pass for the landing; P5 is the case where it can (issue #30). C1 and C5 check that the
+        // centring after each verified zoom landed, which is what the advice for the R6's drop after
+        // a zoom-out rests on (issue #30, `zoompan`).
         const long MaxMs = 700;
         int rounds = parse.GetValue(roundsOpt);
         Log($"StartLiveView = {await camera.StartLiveViewAsync()}");
@@ -1722,24 +1898,36 @@ try
         var (cx, cy) = ((sensor.Width - m0.Width) / 2, (sensor.Height - m0.Height) / 2);
         Log($"sensor {sensor.Width}x{sensor.Height}, magnifier {m0.Width}x{m0.Height}, centre ({cx},{cy})");
 
+        var rows = new List<(string Check, string Expect, long Ms, bool Ok)>();
+
         async Task ZoomCentred(uint z)
         {
-            Log($"  zoom {z} = {await camera!.SetEvfZoomAsync(z, verify: false)}");
+            // Verified, so the pan below goes out after the body shows the new magnification: an R6
+            // drops a pan sent 13-17 ms after zooming out to 1x (issue #30, `zoompan`). Judged on
+            // record 13 in a frame read after the settle; the time is the verified zoom's own.
+            var sw = ClockWatch.StartNew(time);
+            var ze = await camera!.SetEvfZoomAsync(z);
+            var zms = sw.ElapsedMilliseconds;
             await camera.SetEvfZoomPositionAsync(cx, cy, verify: false);
             await Settle();
+            var at = (await Info())?.Magnifier;
+            var ok = ze is EdsError.OK && at is { } c && c.X == cx && c.Y == cy;
+            rows.Add(($"C{z} zoom {z}, then centre", $"record 13 at ({cx},{cy}) 1.5 s after the pan; zoom time, no bound", zms, ok));
+            Log($"  zoom {z} = {ze}, {zms} ms; centre ({cx},{cy}): record 13 {(at is { } g ? $"({g.X},{g.Y})" : "no frame")}"
+                + $"  {(ok ? "ok" : "FAIL")}");
         }
-
-        var rows = new List<(string Check, string Expect, long Ms, bool Ok)>();
         async Task Pan(string check, string expect, uint x, uint y, Func<CanonEvfRect, bool> landedRight)
         {
             var sw = ClockWatch.StartNew(time);
-            var (e, _) = await camera!.SetEvfZoomPositionAsync(x, y);
+            var (e, returned) = await camera!.SetEvfZoomPositionAsync(x, y);
             var ms = sw.ElapsedMilliseconds;
             var now = (await Info())?.Magnifier;
             var ok = e is EdsError.OK && ms < MaxMs && now is { } r && landedRight(r);
             rows.Add((check, expect, ms, ok));
-            Log($"  {check}: ({x},{y}) = {e}, {ms} ms, record 13 {(now is { } g ? $"({g.X},{g.Y})" : "no frame")}"
-                + $"  {(ok ? "ok" : "FAIL")}");
+            // What the call returned is logged as well: the zoom rect of the frame it settled on, which
+            // at 5x is the magnifier's position and at 1x the whole sensor.
+            Log($"  {check}: ({x},{y}) = {e}, {ms} ms, returned {(returned is { } q ? $"({q.X},{q.Y})" : "no frame")}, "
+                + $"record 13 {(now is { } g ? $"({g.X},{g.Y})" : "no frame")}  {(ok ? "ok" : "FAIL")}");
         }
 
         for (int round = 1; round <= rounds; round++)
@@ -1759,6 +1947,28 @@ try
             await Pan("P4 5x, to (0,0), clamped",
                 "record 13 near (0,0): (271,364) on a 6D with a lens, (196,212) on an R6, (0,0) bare; under 0.7 s",
                 0, 0, r => r.X <= 600 && r.Y <= 600);
+
+            // P5 is the stale start of issue #30: an unverified pan, then 0.3 s later a verified one.
+            // Over PTP/IP an R6 hands out the first pan's landing after the second command went out,
+            // and judged on arrival it passed for the second one's. The target is new to each round
+            // and no other pan visits it, so no frame from before the move can show it: a call that
+            // returns it saw the landing, and one that runs out its timeout on an old frame fails.
+            // Judged on what the call returned (record 18 at 5x is the magnifier's position); record
+            // 13 is read afterwards too, to say where the body went.
+            var step = 100u * (uint)((round - 1) % 10);
+            var (tx, ty) = (1500u + step, 800u + step);
+            await camera.SetEvfZoomPositionAsync(3000, 2000, verify: false);
+            for (var t = ClockWatch.StartNew(time); t.ElapsedMilliseconds < 300;) await Info();
+            var quick = ClockWatch.StartNew(time);
+            var (qe, landed) = await camera.SetEvfZoomPositionAsync(tx, ty);
+            var qms = quick.ElapsedMilliseconds;
+            var after = (await Info())?.Magnifier;
+            var qok = qe is EdsError.OK && landed is { } l && l.X == tx && l.Y == ty;
+            rows.Add(("P5 5x, new target 0.3 s after a raw pan", "returns the target, not (3000,2000); no time bound", qms, qok));
+            Log($"  P5 5x, ({tx},{ty}) 0.3 s after a raw pan to (3000,2000): = {qe}, {qms} ms, "
+                + $"returned {(landed is { } lr ? $"({lr.X},{lr.Y})" : "no frame")}, "
+                + $"record 13 after {(after is { } a ? $"({a.X},{a.Y})" : "no frame")}  {(qok ? "ok" : "FAIL")}");
+            await Settle();
         }
 
         await ZoomCentred(1);
@@ -1775,6 +1985,216 @@ try
         }
         Log($"pan: {failures} check(s) failed, exit code {failures}");
         return failures;
+    }
+
+    if (mode is "rec10")
+    {
+        // Issue #30: does record 10 say when a frame was made, so that a pan's settle can ignore every
+        // frame made before the 0x9159 was sent? Every poll is logged with its host time, record 10's
+        // two words, record 13 (the magnifier) and a hash of the JPEG; every 0x9159 with the host time
+        // it was sent and answered. The pans go out raw (verify: false), so nothing between two polls
+        // but the command itself. The fixtures read record 10 as [Unix seconds][a word under 1000];
+        // whether that word is milliseconds or a frame counter is the first thing the summary answers.
+        int rounds = parse.GetValue(roundsOpt);
+        // The CSV is read by tools, not people: a French locale wrote "1275,7" and split every time in two.
+        System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
+        var rows = new List<(double T0, double T1, string Phase, string Kind, string Detail,
+            uint? S, uint? W1, (uint X, uint Y)? Mag, uint? Zoom, int Len, uint Hash)>();
+        var pans = new List<(string Name, double Sent, double Answered, uint X, uint Y, EdsError Err)>();
+
+        static uint U32(ReadOnlySpan<byte> s, int at) => BitConverter.ToUInt32(s[at..(at + 4)]);
+        static uint Fnv(ReadOnlySpan<byte> s)
+        {
+            uint h = 2166136261;
+            foreach (var b in s) h = (h ^ b) * 16777619;
+            return h;
+        }
+        double Now() => clock.Elapsed.TotalMilliseconds;
+
+        (uint Width, uint Height)? sensor = null;
+        (uint W, uint H)? magSize = null;
+
+        async Task Poll(string phase, int ms)
+        {
+            var until = Now() + ms;
+            while (Now() < until)
+            {
+                var t0 = Now();
+                var (e, records) = await camera!.GetLiveViewRecordsAsync();
+                var t1 = Now();
+                if (e is not EdsError.OK || records.Count is 0)
+                {
+                    rows.Add((t0, t1, phase, "empty", e.ToString(), null, null, null, null, 0, 0));
+                    await Task.Delay(TimeSpan.FromMilliseconds(15), time);
+                    continue;
+                }
+                uint? s = null, w1 = null, zoom = null;
+                (uint, uint)? mag = null;
+                int len = 0; uint hash = 0;
+                foreach (var r in records)
+                {
+                    var p = r.Payload.Span;
+                    if (r.IsImage) { len = p.Length; hash = Fnv(p); }
+                    else if (r.Type == 10 && p.Length >= 8) (s, w1) = (U32(p, 0), U32(p, 4));
+                    else if (r.Type == 13 && p.Length >= 16) { mag = (U32(p, 0), U32(p, 4)); magSize = (U32(p, 8), U32(p, 12)); }
+                    else if (r.Type == 14 && p.Length >= 8) sensor = (U32(p, 0), U32(p, 4));
+                    else if (r.Type == 4 && p.Length >= 4) zoom = U32(p, 0);
+                }
+                rows.Add((t0, t1, phase, len > 0 ? "frame" : "noimage", "", s, w1, mag, zoom, len, hash));
+                if (len is 0) await Task.Delay(TimeSpan.FromMilliseconds(15), time);
+            }
+        }
+
+        async Task Pan(string name, uint x, uint y, int watchMs)
+        {
+            var sent = Now();
+            var (e, _) = await camera!.SetEvfZoomPositionAsync(x, y, verify: false);
+            var answered = Now();
+            pans.Add((name, sent, answered, x, y, e));
+            rows.Add((sent, answered, name, "0x9159", $"({x},{y}) = {e}", null, null, null, null, 0, 0));
+            Log($"  {name}: 0x9159({x},{y}) = {e}, sent at {sent:F0} ms, answered in {answered - sent:F0} ms");
+            await Poll(name, watchMs);
+        }
+
+        Log($"StartLiveView = {await camera.StartLiveViewAsync()}");
+        var (afErr, afSystem) = await camera.GetEvfAfSystemAsync();
+        Log($"Evf_AFMode = {afSystem} ({afErr}). With a lens attached, the 5x pans need Live or Quick.");
+        await Poll("warmup", 1500);
+        await Poll("rest-1x", 6000);
+        if (sensor is not { } sz || magSize is not { } ms0 || rows.All(r => r.S is null))
+        {
+            Log("No frame with records 10, 13 and 14: nothing below this line means anything.");
+            Log($"StopLiveView = {await camera.StopLiveViewAsync()}");
+            return 1;
+        }
+        var (cx, cy) = ((sz.Width - ms0.W) / 2, (sz.Height - ms0.H) / 2);
+        Log($"sensor {sz.Width}x{sz.Height}, magnifier {ms0.W}x{ms0.H}, centre ({cx},{cy})");
+
+        for (int round = 1; round <= rounds; round++)
+        {
+            Log($"--- round {round}");
+            Log($"  zoom 1 = {await camera.SetEvfZoomAsync(1, verify: false)}");
+            await Pan($"r{round} 1x centre", cx, cy, 2500);
+            await Pan($"r{round} 1x (1000,1000)", 1000, 1000, 2500);
+            // The stale-target shape of #27: the next target is where the magnifier stood a moment ago.
+            Log($"  zoom 5 = {await camera.SetEvfZoomAsync(5, verify: false)}");
+            await Poll($"r{round} zoom5", 2500);
+            await Pan($"r{round} 5x (1000,1000) again", 1000, 1000, 2500);
+            await Pan($"r{round} 5x (3000,2000)", 3000, 2000, 2500);
+            await Pan($"r{round} 5x centre", cx, cy, 2500);
+            await Pan($"r{round} 5x (0,0) clamped", 0, 0, 2500);
+            // Two pans 300 ms apart, the second back to where the first started: the body is still
+            // sending frames from before the first when the second goes out.
+            await Pan($"r{round} 5x quick (3000,2000)", 3000, 2000, 300);
+            await Pan($"r{round} 5x quick back (0,0)", 0, 0, 2500);
+        }
+        Log($"  zoom 1 = {await camera.SetEvfZoomAsync(1, verify: false)}");
+        await camera.SetEvfZoomPositionAsync(cx, cy, verify: false);
+        Log($"StopLiveView = {await camera.StopLiveViewAsync()}");
+
+        var csv = Path.Combine(outDir, "rec10-polls.csv");
+        await File.WriteAllLinesAsync(csv,
+            ["t0_ms,t1_ms,phase,kind,detail,rec10_w0,rec10_w1,rec13_x,rec13_y,rec4_zoom,jpeg_len,jpeg_fnv"
+            , .. rows.Select(r => string.Join(',',
+                $"{r.T0:F1}", $"{r.T1:F1}", $"\"{r.Phase}\"", r.Kind, $"\"{r.Detail}\"",
+                r.S is { } s ? $"0x{s:X8}" : "", r.W1?.ToString() ?? "",
+                r.Mag?.X.ToString() ?? "", r.Mag?.Y.ToString() ?? "", r.Zoom?.ToString() ?? "",
+                r.Len.ToString(), r.Len > 0 ? $"{r.Hash:X8}" : ""))]);
+
+        // ---- What record 10 is
+        var frames = rows.Where(r => r.Kind is "frame" && r.S is not null).ToList();
+        var polls = rows.Count(r => r.Kind is not "0x9159");
+        Console.WriteLine();
+        Log("================ RECORD 10 ================");
+        Log($"{polls} polls, {frames.Count} with an image and record 10, {rows.Count(r => r.Kind is "empty")} empty, "
+            + $"{rows.Count(r => r.Kind is "noimage")} with records but no image");
+        var maxW1 = frames.Max(r => r.W1!.Value);
+        Log($"word 1 ranges {frames.Min(r => r.W1!.Value)}-{maxW1} ({(maxW1 < 1000 ? "always under 1000" : "reaches 1000 or more: not milliseconds")})");
+        // The body's own clock, which is local time: read as Unix seconds it lands hours off UTC (+10 h on
+        // the 6D run of 2026-11-16, +1 h on the R6 runs in #30), so it is printed without a zone, beside
+        // the host's local time.
+        Log($"word 0 as Unix seconds, the body's local clock: {DateTimeOffset.FromUnixTimeSeconds(frames[0].S!.Value):yyyy-MM-dd HH:mm:ss} .. "
+            + $"{DateTimeOffset.FromUnixTimeSeconds(frames[^1].S!.Value):yyyy-MM-dd HH:mm:ss}  (host local now {time.GetLocalNow():yyyy-MM-dd HH:mm:ss})");
+
+        double Cam(uint s, uint w1) => (s - (double)frames[0].S!.Value) * 1000 + w1;   // ms, if word 1 is ms
+        int sameStamp = 0, sameStampSameJpeg = 0, newStampSameJpeg = 0, backwards = 0, plusOne = 0;
+        var deltas = new List<double>();
+        for (int i = 1; i < frames.Count; i++)
+        {
+            var (a, b) = (frames[i - 1], frames[i]);
+            var d = Cam(b.S!.Value, b.W1!.Value) - Cam(a.S!.Value, a.W1!.Value);
+            if (b.S == a.S && b.W1 == a.W1) { sameStamp++; if (b.Hash == a.Hash) sameStampSameJpeg++; continue; }
+            if (b.Hash == a.Hash) newStampSameJpeg++;
+            if (d < 0) backwards++;
+            if (b.S == a.S && b.W1 == a.W1 + 1) plusOne++;
+            deltas.Add(d);
+        }
+        deltas.Sort();
+        string Pct(double p) => deltas.Count is 0 ? "-" : $"{deltas[(int)Math.Min(deltas.Count - 1, p * deltas.Count)]:F0}";
+        Log($"consecutive frames: {sameStamp} repeat record 10 ({sameStampSameJpeg} of them with the same JPEG), "
+            + $"{newStampSameJpeg} new record 10 with the same JPEG, {backwards} go backwards, {plusOne} step word 1 by exactly 1");
+        Log($"step between distinct stamps, as ms: min {Pct(0)}, median {Pct(0.5)}, p90 {Pct(0.9)}, max {Pct(1)}");
+        var rest = frames.Where(r => r.Phase is "rest-1x").ToList();
+        if (rest.Count > 1)
+        {
+            var camSpan = Cam(rest[^1].S!.Value, rest[^1].W1!.Value) - Cam(rest[0].S!.Value, rest[0].W1!.Value);
+            Log($"rest-1x: {rest.Count} frames over {rest[^1].T1 - rest[0].T1:F0} ms of host time and {camSpan:F0} ms of record 10 time");
+        }
+
+        // Host-to-camera offset: a frame is received after it is made, so the smallest
+        // (receipt - stamp) over the run puts every stamp on the host clock no later than its receipt.
+        var offset = frames.Min(r => r.T1 - Cam(r.S!.Value, r.W1!.Value));
+        double Made(uint? s, uint? w1) => Cam(s!.Value, w1!.Value) + offset;
+        var lat = frames.Select(r => r.T1 - (Cam(r.S!.Value, r.W1!.Value) + offset)).OrderBy(v => v).ToList();
+        Log($"receipt - made (host clock, made = stamp + min offset): median {lat[lat.Count / 2]:F0} ms, "
+            + $"p90 {lat[(int)(lat.Count * 0.9)]:F0} ms, max {lat[^1]:F0} ms");
+
+        // ---- Each pan: does "made before the send" pick out exactly the frames that still show the old position?
+        Console.WriteLine();
+        Log("================ PANS ================");
+        // "New" is where the pan ended up (record 13 on the last frame watched), not "anything but the start":
+        // a target that clamps to where the magnifier already stood (5x (0,0) after a clamped (0,0)) lands
+        // on its own start, and the frames in between are the previous pan arriving late. Judged against the
+        // start, every landed frame of such a pan read "old" and was counted as the body's latency.
+        Log("new = record 13 where the pan ended up (its last frame); old = anywhere else. made-send in ms on the host clock.");
+        int oldBefore = 0, oldAfter = 0, newBefore = 0, newAfter = 0;
+        foreach (var p in pans)
+        {
+            var before = frames.LastOrDefault(r => r.T1 <= p.Sent && r.Mag is not null);
+            var after = frames.Where(r => r.T0 >= p.Answered && r.Phase == p.Name && r.Mag is not null).ToList();
+            if (before.Mag is not { } from || after.Count is 0) { Log($"{p.Name}: no frame either side"); continue; }
+            var line = new System.Text.StringBuilder($"{p.Name}: from ({from.X},{from.Y}) to ({p.X},{p.Y}), {after.Count} frames:");
+            if (after.All(r => r.Mag == from)) { Log($"{line} record 13 never moved, not counted"); continue; }
+            var landing = after[^1].Mag!.Value;
+            if (landing == from)
+            {
+                Log($"{line} ends where it started ({from.X},{from.Y}), so its landing cannot be told from no move; "
+                    + "the other positions seen were an earlier pan arriving late. Not counted");
+                continue;
+            }
+            bool moved = false;
+            foreach (var r in after)
+            {
+                var m = Made(r.S, r.W1) - p.Sent;
+                var isOld = r.Mag != landing;
+                if (isOld && m < 0) oldBefore++;
+                else if (isOld) oldAfter++;
+                else if (m < 0) newBefore++;
+                else newAfter++;
+                if (!moved || isOld)
+                    line.Append($" [{r.T1 - p.Sent:F0} ms recv, made {m:+0;-0}, {(isOld ? "old" : $"({r.Mag!.Value.X},{r.Mag!.Value.Y})")}]");
+                if (!isOld && !moved) { moved = true; line.Append(" ->"); }
+            }
+            Log(line.ToString());
+        }
+        Console.WriteLine();
+        Log($"frames after a send: old & made before {oldBefore}, old & made after {oldAfter}, "
+            + $"new & made before {newBefore}, new & made after {newAfter}");
+        Log("A frame made before its send that shows the new position means the offset is off (or record 10 is "
+            + "not when a frame was made). Old frames made after the send are the body's own latency, which "
+            + "a settle that ignores frames made before the send still has to wait out.");
+        Log($"Polls: {csv}");
+        return 0;
     }
 
     if (mode is "zoom")
@@ -1887,6 +2307,126 @@ try
 
         await camera.SetEvfZoomAsync(1);
         Log($"\nStopLiveView = {await camera.StopLiveViewAsync()}");
+        return 0;
+    }
+
+    if (mode is "zoompan")
+    {
+        // Seen in rec10 (#30): a pan sent 5 ms after zooming 5x -> 1x never moved record 13, where the
+        // same pan after a zoom that changed nothing did. Each trial starts settled at a known zoom and
+        // position, sends the zoom, waits, sends the pan, and watches record 13. The 1->1 and
+        // 5->5 pairs are the controls: the same zoom command, no change of magnification.
+        // A trial is judged on record 13 reaching the target, not on leaving the start: over PTP/IP an
+        // R6 hands out frames seconds late (#30), so the settled start can be a stale frame, and a drop
+        // judged against it reads as a move. Both targets lie inside the sensor, where a pan lands exactly.
+        int rounds = parse.GetValue(roundsOpt);
+        var pairs = parse.GetValue(pairsOpt)!;
+        var delays = parse.GetValue(delaysOpt)!;
+        int watchMs = parse.GetValue(watchMsOpt);
+        static uint U32(ReadOnlySpan<byte> s, int at) => BitConverter.ToUInt32(s[at..(at + 4)]);
+
+        async Task<((uint X, uint Y)? Mag, uint? Zoom, (uint W, uint H)? Sensor, (uint W, uint H)? Size)> Frame()
+        {
+            for (var t = ClockWatch.StartNew(time); t.ElapsedMilliseconds < 1000;)
+            {
+                var (e, records) = await camera!.GetLiveViewRecordsAsync();
+                if (e is EdsError.OK && records.Any(r => r.IsImage))
+                {
+                    (uint, uint)? mag = null, sensor = null, size = null; uint? zoom = null;
+                    foreach (var r in records)
+                    {
+                        var p = r.Payload.Span;
+                        if (r.Type == 13 && p.Length >= 16) { mag = (U32(p, 0), U32(p, 4)); size = (U32(p, 8), U32(p, 12)); }
+                        else if (r.Type == 14 && p.Length >= 8) sensor = (U32(p, 0), U32(p, 4));
+                        else if (r.Type == 4 && p.Length >= 4) zoom = U32(p, 0);
+                    }
+                    return (mag, zoom, sensor, size);
+                }
+                await Task.Delay(TimeSpan.FromMilliseconds(10), time);
+            }
+            return (null, null, null, null);
+        }
+        async Task<((uint X, uint Y)? Mag, uint? Zoom)> Settle(int ms)
+        {
+            ((uint X, uint Y)? Mag, uint? Zoom) last = (null, null);
+            for (var t = ClockWatch.StartNew(time); t.ElapsedMilliseconds < ms;)
+                if (await Frame() is { Mag: not null } f) last = (f.Mag, f.Zoom);
+            return last;
+        }
+
+        Log($"StartLiveView = {await camera.StartLiveViewAsync()}");
+        var (afErr, afSystem) = await camera.GetEvfAfSystemAsync();
+        Log($"Evf_AFMode = {afSystem} ({afErr}).");
+        await Settle(1500);
+        if (await Frame() is not { Sensor: { } sz, Size: { } m0 })
+        {
+            Log("No frame with records 13 and 14: nothing below this line means anything.");
+            Log($"StopLiveView = {await camera.StopLiveViewAsync()}");
+            return 1;
+        }
+        var centre = ((sz.W - m0.W) / 2, (sz.H - m0.H) / 2);
+        Log($"sensor {sz.W}x{sz.H}, magnifier {m0.W}x{m0.H}, centre {centre}");
+        Log($"pairs {string.Join(" ", pairs.Select(p => $"{p.From}:{p.To}"))}, delays {string.Join(" ", delays)} ms, watch {watchMs} ms, {rounds} round(s)");
+
+        var trials = new List<(string Pair, int Delay, string Target, bool Landed, long PanAt, long PanTook, string Detail)>();
+        (uint, uint)[] targets = [centre, (1000, 1000)];
+        for (int round = 1; round <= rounds; round++)
+        {
+            Log($"--- round {round}");
+            foreach (var (from, to) in pairs)
+            foreach (var delay in delays)
+            foreach (var target in targets)
+            {
+                // Settled start: magnification `from`, magnifier at (0,0), which lands near a corner,
+                // far from both targets.
+                await camera.SetEvfZoomAsync(from, verify: false);
+                await Settle(1200);
+                await camera.SetEvfZoomPositionAsync(0, 0, verify: false);
+                var start = await Settle(1200);
+
+                var sw = ClockWatch.StartNew(time);
+                var zErr = await camera.SetEvfZoomAsync(to, verify: false);
+                var zoomAt = sw.ElapsedMilliseconds;
+                // Task.Delay moves in 15.6 ms steps on Windows (20 ms waits about 30, 50 and 60 both
+                // about 62), too coarse for delays under 100 ms: sleep to within two steps, then yield.
+                if (delay > 32) await Task.Delay(TimeSpan.FromMilliseconds(delay - 32), time);
+                while (sw.ElapsedMilliseconds - zoomAt < delay) await Task.Yield();
+                // Timed at its call and at its answer: the event pump takes the same session gate every
+                // 200 ms, so a pan can wait for a GetEvent in flight, and it reaches the wire between the two.
+                var panAt = sw.ElapsedMilliseconds;
+                var (pErr, _) = await camera.SetEvfZoomPositionAsync(target.Item1, target.Item2, verify: false);
+                var panAnsweredAt = sw.ElapsedMilliseconds;
+                var panSent = ClockWatch.StartNew(time);
+
+                long firstAt = -1;
+                ((uint X, uint Y)? Mag, uint? Zoom) last = (null, null);
+                while (panSent.ElapsedMilliseconds < watchMs)
+                {
+                    var f = await Frame();
+                    if (f.Mag is null) continue;
+                    last = (f.Mag, f.Zoom);
+                    if (firstAt < 0 && f.Mag == target) firstAt = panSent.ElapsedMilliseconds;
+                }
+                var landed = last.Mag == target;
+                var pair = $"{from}x->{to}x";
+                var t = $"({target.Item1},{target.Item2})";
+                var detail = $"start {start.Mag} z{start.Zoom}, zoom={zErr} at +{zoomAt} ms, pan at +{panAt} ms ={pErr} at +{panAnsweredAt} ms, end {last.Mag} z{last.Zoom}";
+                trials.Add((pair, delay, t, landed, panAt, panAnsweredAt - panAt, detail));
+                Log($"  {pair} delay {delay,4} ms target {t,-12} {(landed ? $"landed, first seen at {firstAt} ms" : "NOT LANDED")}   {detail}");
+            }
+        }
+
+        await camera.SetEvfZoomAsync(1, verify: false);
+        await Settle(800);
+        await camera.SetEvfZoomPositionAsync(centre.Item1, centre.Item2, verify: false);
+        Log($"StopLiveView = {await camera.StopLiveViewAsync()}");
+
+        Console.WriteLine();
+        Log("================ ZOOM THEN PAN ================");
+        foreach (var g in trials.GroupBy(r => (r.Pair, r.Delay)))
+            Log($"{g.Key.Pair,-7} delay {g.Key.Delay,4} ms: landed {g.Count(r => r.Landed)}/{g.Count()}"
+                + $", pan at +{g.Min(r => r.PanAt)}-{g.Max(r => r.PanAt)} ms, answered {g.Min(r => r.PanTook)}-{g.Max(r => r.PanTook)} ms later"
+                + $"  ({string.Join(", ", g.GroupBy(r => r.Target).Select(tg => $"{tg.Key} {tg.Count(r => r.Landed)}/{tg.Count()}"))})");
         return 0;
     }
 

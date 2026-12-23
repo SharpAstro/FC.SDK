@@ -555,6 +555,8 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
             }
         }
 
+        AddCustomFunctionRows(rows);
+
         rows.Add(SectionHeader($"Event-stream property cache ({_state.RawProperties.Count})"));
         if (_state.RawProperties.Count == 0)
         {
@@ -619,6 +621,136 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
             .Pad(3f)
             .RowH(ViewerTheme.Metrics.ItemHeight);
     }
+
+    /// <summary>
+    /// The Custom Functions the camera last sent, in its own menu's words, each settable from here so
+    /// the operator can check the camera's menu shows what was written. A write waits for "Matches" or
+    /// "Doesn't match" and is then undone, so the panel measures and leaves the body as it was.
+    /// </summary>
+    /// <remarks>
+    /// A 6D sends only the group its menu last showed, so the header names that group and the rows
+    /// follow the camera's screen as it moves between groups.
+    /// </remarks>
+    private void AddCustomFunctionRows(List<Layout.Node> rows)
+    {
+        var entries = _state.CustomFunctions;
+        var catalog = CanonCustomFunctionCatalog.For(_state.Model);
+        // One wire group can hold items of several menu groups (an R6 sends 1-1, 1-7 and 2-1 together).
+        var menuGroups = entries.Select(e => catalog.FirstOrDefault(i => i.FunctionId == e.FunctionId)?.Group)
+            .OfType<string>().Distinct().ToList();
+        var shownGroup = menuGroups.Count > 0 ? string.Join(" + ", menuGroups)
+            : entries.Count > 0 ? $"group {entries[0].GroupId}" : null;
+        rows.Add(SectionHeader(shownGroup is null ? "Custom Functions" : $"Custom Functions: {shownGroup}"));
+
+        var trial = _state.CfnTrial;
+        var unavailable = !_state.SessionOpen ? "Open a session first"
+            : trial is not null ? "Answer the open check first"
+            : _state.BusyOperation is { } busy ? $"Waiting for {busy}"
+            : null;
+
+        rows.Add(Button(entries.Count == 0 ? "Read C.Fn from the camera" : "Read C.Fn again", "cfn-read",
+            _actions.RefreshCustomFunctions, !_state.SessionOpen ? "Open a session first" : null,
+            tooltip: "Open a C.Fn group on the camera to show it here"));
+        if (entries.Count == 0) return;
+        if (catalog.Count == 0)
+            rows.Add(Note($"No names for {_state.Model ?? "this body"} yet; raw values below."));
+
+        foreach (var entry in entries)
+        {
+            var any = catalog.FirstOrDefault(i => i.FunctionId == entry.FunctionId);
+            var value = any is null || any.Word >= entry.Values.Count ? entry.Value : entry.Values[any.Word];
+            // Two items can share an id (an R6's increments): name the one whose option the value is.
+            var info = any is null ? null : CanonCustomFunctionCatalog.Describe(_state.Model, entry.FunctionId, value);
+            var label = info is null ? $"0x{entry.FunctionId:X4}" : $"{info.MenuLabel} {info.Name}";
+            // A value two items share names neither of them (an R6's 0x0101 at 0, its factory state: 1/3-stop for
+            // both increments), but it is still their value. The row then names both items with the option they
+            // agree on and carries their note, where it used to be the raw id and number with no note at all.
+            var sharing = info is null && any is not null
+                ? catalog.Where(i => i.FunctionId == entry.FunctionId && i.OptionFor(value) is not null).ToList()
+                : [];
+
+            if (info is not null && CanonCustomFunctionCatalog.FormatRange(info, entry.Values) is { } range)
+            {
+                rows.Add(CfnRow(label, range, ViewerTheme.Palette.HeaderText, StepSpacer(), StepSpacer()));
+            }
+            else if (sharing.Count > 1)
+            {
+                rows.Add(CfnRow(string.Join(", ", sharing.Select(i => i.MenuLabel)), sharing[0].OptionFor(value) ?? $"value {value}",
+                    ViewerTheme.Palette.HeaderText, StepSpacer(), StepSpacer()));
+            }
+            else if (info is null || info.Options.Count == 0)
+            {
+                rows.Add(CfnRow(label, string.Join(",", entry.Values), ViewerTheme.Palette.DimText, StepSpacer(), StepSpacer()));
+            }
+            else if (info.IsMask)
+            {
+                rows.Add(CfnRow(label, $"mask 0x{value:X}" + (info.Guess ? " (bit order unconfirmed)" : ""),
+                    ViewerTheme.Palette.HeaderText, StepSpacer(), StepSpacer()));
+                for (int bit = 0; bit < info.Options.Count; bit++)
+                {
+                    var mask = 1u << bit;
+                    var on = (value & mask) != 0;
+                    var next = value ^ mask;
+                    var shown = $"{info.Options[bit]} {(on ? "unticked" : "ticked")}";
+                    var box = Layout.Builder.Checkbox(info.Options[bit], on,
+                            _ => { if (unavailable is null) _actions.TryCustomFunction(info, next, shown); },
+                            ViewerTheme.Checkbox, SmallFontSize, new HitResult.ButtonHit($"cfn-{entry.FunctionId:X4}-{bit}"))
+                        .PadX(18f)
+                        .RowH(ViewerTheme.Metrics.ItemHeight);
+                    rows.Add(unavailable is null ? box : box.Disabled(unavailable));
+                }
+            }
+            else if (!info.Writable)
+            {
+                // Known to leave the body inconsistent when written (an R6's 0x0101): shown, not offered.
+                rows.Add(CfnRow(label, info.OptionFor(value) ?? $"value {value}", ViewerTheme.Palette.HeaderText, StepSpacer(), StepSpacer()));
+            }
+            else
+            {
+                // Steps go through the options in menu order, each written as its own wire value
+                // (an R6's bracketed-shot count is 3, 2, 5, 7, not 0..3).
+                var count = info.Options.Count;
+                string Show(uint v) => info.OptionFor(v) ?? $"value {v}";
+                var text = Show(value) + (info.Guess ? " (guess)" : "");
+                var at = Enumerable.Range(0, count).FirstOrDefault(i => info.ValueOf(i) == value, -1);
+                var prev = info.ValueOf(at < 0 ? 0 : (at + count - 1) % count);
+                var next = info.ValueOf(at < 0 ? 0 : (at + 1) % count);
+                rows.Add(CfnRow(label, text, info.Guess ? ViewerTheme.Warn : ViewerTheme.Palette.HeaderText,
+                    StepButton(Layout.IconKind.CaretLeft, $"cfn-{entry.FunctionId:X4}-prev", unavailable,
+                        () => _actions.TryCustomFunction(info, prev, Show(prev))),
+                    StepButton(Layout.IconKind.CaretRight, $"cfn-{entry.FunctionId:X4}-next", unavailable,
+                        () => _actions.TryCustomFunction(info, next, Show(next)))));
+            }
+
+            if ((info ?? (sharing.Count > 1 ? sharing[0] : null))?.Note is { } note)
+                rows.Add(Note(note));
+
+            if (trial is not null && trial.FunctionId == entry.FunctionId)
+            {
+                rows.Add(Note(trial.Kept
+                    ? $"Reopen {info?.MenuLabel} on the camera. Does it show \"{trial.Shown}\"?"
+                    : "The camera kept its old value. Undo puts the table back."));
+                rows.Add(Layout.Builder.HStack(
+                        Button(trial.Kept ? "✓ Matches" : "Undo", "cfn-yes", () => _actions.AnswerCustomFunction(true)).WStar().HStar(),
+                        Button("✗ Doesn't match", "cfn-no", () => _actions.AnswerCustomFunction(false),
+                            trial.Kept ? null : "Nothing to compare: the write did not take",
+                            background: ViewerTheme.DangerBg).WStar().HStar())
+                    .WithGap(4f)
+                    .RowH(ViewerTheme.Metrics.ItemHeight));
+            }
+        }
+    }
+
+    /// <summary>A C.Fn row: the same columns as <see cref="ControlRow"/>, so the panel's values line up.</summary>
+    private Layout.Node CfnRow(string label, string value, RGBAColor32 valueColor, Layout.Node back, Layout.Node forward) =>
+        Layout.Builder.HStack(
+                Layout.Builder.Text(label, SmallFontSize, ViewerTheme.Palette.BodyText).WStar(1.15f).HStar().WithTooltip(label),
+                Layout.Builder.Text(value, SmallFontSize, valueColor).WStar(1.5f).HStar().WithTooltip(value),
+                back,
+                forward)
+            .WithGap(4f)
+            .Pad(3f)
+            .RowH(ViewerTheme.Metrics.ItemHeight);
 
     // ---------------------------------------------------------------- log panel
 
@@ -728,6 +860,11 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
             // image actually reaches on an SDR one. An HDR frame repaints in full, and this runs every frame
             // the pane is painted, which is what the composite needs.
             _renderer.DrawHdrImage(tex, x, y, w, h, hdr.Primaries, hdr.PeakNits);
+        }
+        else if (image is HdrPlanes planes && tex.MeasuredPeak is { } peak)
+        {
+            // The same, from the texture the GPU converted; it is shown only once its peak is known.
+            _renderer.DrawHdrImage(tex, x, y, w, h, planes.Primaries, HeifPreview.PeakNits(peak));
         }
         else
         {
@@ -915,6 +1052,11 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
     /// by hand for a frame, which covered in-flight frames and not the one being recorded.
     /// </para>
     /// <para>
+    /// <see cref="HdrPlanes"/> are converted by the upload itself (a compute dispatch), and shown only once that
+    /// frame has retired and the peak it measured is known: two or three frames, during which the previous texture
+    /// keeps showing as it does for any upload.
+    /// </para>
+    /// <para>
     /// One upload in flight at a time. A raster that arrives while one is queued waits for the next
     /// frame, when the host submits the newest again; replacing a texture the queue still holds would
     /// dispose it under the queue.
@@ -956,24 +1098,47 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
             // Same instance as last time means nothing changed, so skip the upload entirely.
             if (_incoming is not null || ReferenceEquals(image, _submitted)) return;
 
-            var texture = image switch
-            {
-                // The 8-bit path, exactly as before HDR existed.
-                Raster raster => VkTexture.CreateDeferred(context, raster.Rgba, raster.Width, raster.Height,
-                    VkFormat.R8G8B8A8Unorm),
-                // Half-float RGBA, for DrawHdrImage.
-                HdrRaster hdr => VkTexture.CreateDeferredFromRgbaFloat(context, hdr.Rgba, hdr.Width, hdr.Height),
-                _ => throw new ArgumentOutOfRangeException(nameof(image), image.GetType().Name, "unknown preview image kind"),
-            };
+            _submitted = image;
+            var texture = Create(ref image);
             context.QueueTextureUpload(texture);
             _incoming = texture;
             _incomingImage = image;
-            _submitted = image;
+        }
+
+        /// <summary>The texture for <paramref name="image"/>, which becomes what it is drawn as when that changes.</summary>
+        private VkTexture Create(ref PreviewImage image)
+        {
+            switch (image)
+            {
+                // The 8-bit path, exactly as before HDR existed.
+                case Raster raster:
+                    return VkTexture.CreateDeferred(context, raster.Rgba, raster.Width, raster.Height, VkFormat.R8G8B8A8Unorm);
+                // Half-float RGBA, for DrawHdrImage.
+                case HdrRaster hdr:
+                    return VkTexture.CreateDeferredFromRgbaFloat(context, hdr.Rgba, hdr.Width, hdr.Height);
+                // Y'CbCr planes, converted and reduced by a compute dispatch in the upload's frame.
+                case HdrPlanes planes:
+                    try
+                    {
+                        return VkTexture.CreateDeferredFromYCbCr(context, planes.Planes, planes.Reduce);
+                    }
+                    catch (NotSupportedException)
+                    {
+                        // A device that cannot run the conversion: the processor converts, once, here.
+                        var raster = planes.CpuFallback();
+                        image = raster;
+                        return VkTexture.CreateDeferredFromRgbaFloat(context, raster.Rgba, raster.Width, raster.Height);
+                    }
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(image), image.GetType().Name, "unknown preview image kind");
+            }
         }
 
         private void Promote()
         {
             if (_incoming is not { IsUploaded: true } ready) return;
+            // Planes are drawn with the peak their conversion measured, known once its frame has retired.
+            if (_incomingImage is HdrPlanes && ready.MeasuredPeak is null) return;
 
             _shown?.Dispose();
             _shown = ready;

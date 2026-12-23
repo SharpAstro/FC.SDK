@@ -19,6 +19,9 @@
        collision-prone barewords (Node, Content, Size<T>). -->
   <ItemGroup>
     <Using Include="DIR.Lib.Layout" Alias="Layout" />
+    <!-- DIR.Lib 13.0 moved RGBAColor32 (and the other pixel types) to SharpAstro.Raster; this is the
+         project-level using its MIGRATION.md recipe names. -->
+    <Using Include="SharpAstro.Raster" />
   </ItemGroup>
 
   <ItemGroup>
@@ -41,23 +44,29 @@
     <ProjectReference Include="..\..\..\SdlVulkan.Renderer\src\SdlVulkan.Renderer\SdlVulkan.Renderer.csproj" />
     <ProjectReference Include="..\..\..\DIR.Lib\src\DIR.Lib\DIR.Lib.csproj" />
     <ProjectReference Include="..\..\..\AppShell\src\SharpAstro.AppShell\SharpAstro.AppShell.csproj" />
-    <!-- Heif: decodes a .HIF/.HEIC capture (Canon HDR PQ) to linear-light floats for the HDR preview. -->
+    <!-- Heif: decodes a .HIF/.HEIC capture (Canon HDR PQ) to the Y'CbCr planes the GPU converts for the HDR preview. -->
     <ProjectReference Include="..\..\..\Codecs\src\SharpAstro.Heif\SharpAstro.Heif.csproj" />
   </ItemGroup>
   <ItemGroup Condition="'$(UseLocalSiblings)' != 'true'">
     <!-- 7.84 is the first with HDR: VulkanContext.Create(hdr: true), VkTexture.CreateFromRgbaFloat,
          VkRenderer.DrawHdrImage. 7.85 is the floor because the 7.83 and 7.84 packages depended on
          DIR.Lib.Debug instead of DIR.Lib, which would put two DIR.Lib assemblies in this build.
-         The pin is 7.95, the latest published, so CI builds what a sibling build here does. -->
-    <PackageReference Include="SdlVulkan.Renderer" Version="7.95.*" />
-    <!-- Not below the DIR.Lib that SdlVulkan.Renderer 7.95 was built against (11.61). -->
-    <PackageReference Include="DIR.Lib" Version="11.63.*" />
+         The HEIF preview's GPU colour conversion needs VkTexture.CreateDeferredFromYCbCr (first in 7.107);
+         the pins below (SdlVulkan 9.0.*, DIR 14.0.*) are far past it, so CI builds what a sibling build
+         here does. -->
+    <!-- SharpAstro.SdlVulkan 9.0 is the first release built on SharpAstro.DIR 14 (SdlVulkan.Renderer #240);
+         8.x is SdlVulkan.Renderer 7.129 under its new id (SharpAstro/.github#20). -->
+    <PackageReference Include="SharpAstro.SdlVulkan" Version="9.0.*" />
+    <!-- SharpAstro.DIR 14.0, which SharpAstro.SdlVulkan 9.0 is built against: RGBAColor32 lives in SharpAstro.Raster
+         since 13.0, and DIR 14 pulls Codecs 4.x (Raster, Png). -->
+    <PackageReference Include="SharpAstro.DIR" Version="14.0.*" />
     <!-- The single-instance gate, shared with the TianWen viewer and GUI. -->
-    <!-- 1.2 is SdlVulkan.Renderer 7.84's floor; 1.1 fails restore with NU1605. -->
-    <PackageReference Include="SharpAstro.AppShell" Version="1.2.*" />
-    <!-- Heif: decodes a .HIF/.HEIC capture (Canon HDR PQ) to linear-light floats for the HDR preview.
-         3.33 is the first release with it (3.33.1613). -->
-    <PackageReference Include="SharpAstro.Heif" Version="3.34.*" />
+    <!-- 1.8 is SharpAstro.SdlVulkan 9.0's floor (1.8.391); 1.2 fails restore with NU1605. -->
+    <PackageReference Include="SharpAstro.AppShell" Version="1.8.*" />
+    <!-- Heif: decodes a .HIF/.HEIC capture (Canon HDR PQ) for the HDR preview. 3.41 is the first with
+         HeifDecoder.DecodeYCbCr, the planes the GPU converts. 4.1 keeps every Codecs package on 4.x with
+         SharpAstro.DIR 14 (Raster 3.x beside Abstractions 4.x is CS0433). -->
+    <PackageReference Include="SharpAstro.Heif" Version="4.1.*" />
   </ItemGroup>
 
   <ItemGroup>

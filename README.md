@@ -1,6 +1,14 @@
-# FC.SDK: Free Canon SDK
+# SharpAstro.Canon.SDK
 
-Canon EOS camera control via PTP over USB, WiFi and Windows MTP. Pure managed C#, no EDSDK binary required.
+FC.SDK, the Free Canon SDK: Canon EOS camera control via PTP over USB, WiFi and Windows MTP. Pure managed C#, no EDSDK binary required.
+
+```bash
+dotnet add package SharpAstro.Canon.SDK        # talk to the camera
+dotnet add package SharpAstro.Canon.SDK.Raw    # decode the CR2 and CR3 files it writes
+```
+
+Up to 4.0 the packages were `FC.SDK` and `FC.SDK.Raw`, now deprecated in favour of these ids; the assemblies and the
+`FC.SDK` namespaces kept their names. [SharpAstro.Canon.SDK.Raw](https://www.nuget.org/packages/SharpAstro.Canon.SDK.Raw) has its own page.
 
 ## Why
 
@@ -242,8 +250,10 @@ came from rather than generalising from one.
 
 If you have a body not listed, `CreateDeviceReportAsync` (or the viewer's device report) is the one artefact
 worth attaching to an issue. It dumps every advertised operation, every announced property with its allowed
-values, and the decoded Custom Function block **in wire order with menu numbers**, which is what makes it
-possible to add a model without owning it, since a reporter can read menu numbers off their own camera.
+values, and the decoded Custom Function block **in wire order with its raw bytes**, which is what makes it
+possible to add a model without owning it. On a 450D the wire order is the camera's own menu order, and on a 6D
+it is within the one group the body sends; on an EOS R6 it is not, and naming an id takes a second report
+after changing one item on the body.
 
 ## Docs
 

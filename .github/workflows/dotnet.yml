@@ -159,13 +159,27 @@ jobs:
     #     differently-numbered set of packages.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
 
+    # Trusted publishing (SharpAstro/.github#22): the OIDC token is swapped for a key that lives one hour,
+    # so no long-lived key is stored. nuget.org's policy names this repo and this file, dotnet.yml.
+    permissions:
+      id-token: write
+      contents: read
     steps:
     - name: Download NuGet packages
       uses: actions/download-artifact@v8
       with:
         name: nuget-packages
+    # Right before the push: the key lasts an hour, and one OIDC token buys one key. NUGET_USER is the
+    # nuget.org account that created the policy, not the package owner.
+    - name: NuGet login (OIDC)
+      uses: NuGet/login@v1
+      id: login
+      with:
+        user: ${{ vars.NUGET_USER }}
     - name: Push NuGet package
-      run: dotnet nuget push **/*.nupkg -s nuget.org -k ${{ secrets.NUGET_API_KEY }}
+      env:
+        NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+      run: dotnet nuget push **/*.nupkg -s nuget.org -k "$NUGET_API_KEY"
 
   # Self-contained NativeAOT builds of the diagnostic viewer, one per RID. A bug reporter should be
   # able to download one file, run it, and send back the log — no .NET SDK, no build step.
