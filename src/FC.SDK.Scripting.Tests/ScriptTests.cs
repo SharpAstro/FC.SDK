@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.Extensions.Time.Testing;
 using FC.SDK.Canon;
 using Shouldly;
@@ -265,6 +266,28 @@ public class ScriptTests
         result.Steps[^1].Source.ShouldBe("cleanup: stop-liveview");
     }
 
+    /// <summary>
+    /// A camera that goes away is the reason a transcript gets read, so the steps up to there are kept. What it throws depends
+    /// on the transport: over WPD COM a plain command's <see cref="COMException"/> comes through as it is.
+    /// </summary>
+    [Theory]
+    [InlineData("raw ioctl")]
+    [InlineData("COM")]
+    public async Task A_camera_that_goes_away_stops_the_run_and_its_steps_are_kept(string route)
+    {
+        Exception gone = route is "COM" ? new COMException("unplugged") : new IOException("unplugged");
+
+        var (result, _, _) = await RunAsync("""
+            start-liveview
+            let x = read Evf_OutputDevice
+            stop-liveview
+            """, new FakeCamera { GoneOnceLive = gone });
+
+        result.Stopped.ShouldBe($"{gone.GetType().Name}: unplugged");
+        result.Succeeded.ShouldBeFalse();
+        result.Steps.Select(s => s.Source).ShouldBe(["start-liveview", "cleanup: stop-liveview"]);
+    }
+
     [Fact]
     public async Task A_refused_command_is_a_failure_with_the_cameras_own_word()
     {
@@ -345,13 +368,24 @@ internal sealed class FakeCamera : IScriptCamera
     public EdsError WriteAnswer { get; init; } = EdsError.OK;
     public EdsError ReleaseAnswer { get; init; } = EdsError.OK;
 
+    /// <summary>When set, the camera is unplugged as soon as live view runs: reading it and stopping live view throw this.</summary>
+    public Exception? GoneOnceLive { get; init; }
+
+    private void ThrowIfGone()
+    {
+        if (LiveView && GoneOnceLive is { } gone) throw gone;
+    }
+
     public void Announce(params uint[] handles)
     {
         foreach (var handle in handles) _announced.Enqueue(handle);
     }
 
-    public Task<uint?> ReadPropertyAsync(ushort code, CancellationToken ct) =>
-        Task.FromResult(Properties.TryGetValue(code, out var value) ? value : (uint?)null);
+    public Task<uint?> ReadPropertyAsync(ushort code, CancellationToken ct)
+    {
+        ThrowIfGone();
+        return Task.FromResult(Properties.TryGetValue(code, out var value) ? value : (uint?)null);
+    }
 
     public Dictionary<uint, uint[]> CustomFunctions { get; } = new();
 
@@ -375,6 +409,7 @@ internal sealed class FakeCamera : IScriptCamera
 
     public Task<EdsError> StopLiveViewAsync(CancellationToken ct)
     {
+        ThrowIfGone();
         Properties[EvfOutput] = _atRest ?? (uint)EdsEvfOutputDevice.TFT;
         _atRest = null;
         LiveView = false;

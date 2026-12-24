@@ -27,6 +27,8 @@
   <ItemGroup>
     <!-- ClockWatch: a stopwatch on a TimeProvider, shared by the three hosts. -->
     <Compile Include="..\Shared\ClockWatch.cs" Link="Shared\ClockWatch.cs" />
+    <!-- CameraExit: lets go of a camera that may be gone, without losing what the run still has to write. -->
+    <Compile Include="..\Shared\CameraExit.cs" Link="Shared\CameraExit.cs" />
   </ItemGroup>
 
 </Project>

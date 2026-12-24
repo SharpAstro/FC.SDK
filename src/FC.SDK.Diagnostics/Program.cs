@@ -418,9 +418,7 @@ if (cameraScript is not null)
     }
     finally
     {
-        await camera.StopEventPollingAsync();
-        Log($"CloseSession = {await camera.CloseSessionAsync()}");
-        await camera.DisposeAsync();
+        await camera.LetGoAsync(Log);
     }
 
     var transcript = Path.Combine(outDir, $"script-{Path.GetFileNameWithoutExtension(file.Name)}.txt");
@@ -442,9 +440,7 @@ if (mode is "cfnmenu")
     }
     finally
     {
-        await camera.StopEventPollingAsync();
-        Log($"CloseSession = {await camera.CloseSessionAsync()}");
-        await camera.DisposeAsync();
+        await camera.LetGoAsync(Log);
     }
 }
 
@@ -458,9 +454,7 @@ if (mode is "cfnwalk")
     }
     finally
     {
-        await camera.StopEventPollingAsync();
-        Log($"CloseSession = {await camera.CloseSessionAsync()}");
-        await camera.DisposeAsync();
+        await camera.LetGoAsync(Log);
     }
 }
 
@@ -527,9 +521,7 @@ if (mode is "watch")
     }
     finally
     {
-        await camera.StopEventPollingAsync();
-        Log($"CloseSession = {await camera.CloseSessionAsync()}");
-        await camera.DisposeAsync();
+        await camera.LetGoAsync(Log);
     }
     return 0;
 }
@@ -2826,9 +2818,7 @@ finally
         Log($"Restoring: Av = {restoreAv} = {await camera.SetApertureAsync(restoreAv)}");
     if (entryIso is { } restoreIso)
         Log($"Restoring: ISO = {restoreIso} = {await camera.SetISOAsync(restoreIso)}");
-    await camera.StopEventPollingAsync();
-    Log($"CloseSession = {await camera.CloseSessionAsync()}");
-    await camera.DisposeAsync();
+    await camera.LetGoAsync(Log);
     Log($"Artefacts in {outDir}");
 }
 return failures;
