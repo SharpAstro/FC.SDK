@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using SharpAstro.Usb;
 
 namespace FC.SDK.Transport;
@@ -44,7 +45,9 @@ internal sealed class UsbCameraWatch(Func<UsbDevice, CanonUsbCamera?> asCamera, 
     /// <exception cref="PlatformNotSupportedException">Neither Windows nor Linux.</exception>
     public static IAsyncEnumerable<CanonUsbChange> OnThisComputerAsync(ILogger logger, TimeProvider timeProvider, CancellationToken ct)
     {
-        var bus = UsbDevices.WatchAsync(logger, timeProvider)
+        // No log for the bus: it names every device that comes or goes, often with its serial number, and a phone or a disk
+        // has no place in the log a camera's owner is asked to send. This class logs the Canon ones itself.
+        var bus = UsbDevices.WatchAsync(NullLogger.Instance, timeProvider)
             .Select(static change => new BusChange(change.Kind, change.Device, change.At));
         var watch = OperatingSystem.IsWindows()
             ? new UsbCameraWatch(OnWindows, logger, timeProvider)
@@ -110,7 +113,10 @@ internal sealed class UsbCameraWatch(Func<UsbDevice, CanonUsbCamera?> asCamera, 
 
         var id = change.Device.InstanceId;
         _starting.RemoveAll(arrival => string.Equals(arrival.Device.InstanceId, id, StringComparison.OrdinalIgnoreCase));
-        return _reported.Remove(id, out var camera) ? new CanonUsbChange(CanonUsbChangeKind.Left, camera, change.At) : null;
+        if (!_reported.Remove(id, out var camera)) return null;
+
+        logger.LogInformation("Canon camera left USB: {Name} ({InstanceId})", camera.Name, id);
+        return new CanonUsbChange(CanonUsbChangeKind.Left, camera, change.At);
     }
 
     /// <summary>Whether a device that arrived is a camera by now.</summary>
@@ -129,9 +135,9 @@ internal sealed class UsbCameraWatch(Func<UsbDevice, CanonUsbCamera?> asCamera, 
         if (timeProvider.GetUtcNow() - arrival.At > StartsWithin)
         {
             _starting.Remove(arrival);
-            logger.LogInformation("{Name} ({InstanceId}) is from Canon but is not a camera that can be connected to: "
+            logger.LogInformation("{Name} ({VendorId:X4}:{ProductId:X4}) is from Canon but is not a camera that can be connected to: "
                 + "a printer or a scanner, or its driver has not started within {Seconds:F0} s",
-                device.DisplayName, device.InstanceId, StartsWithin.TotalSeconds);
+                device.DisplayName, device.VendorId, device.ProductId, StartsWithin.TotalSeconds);
         }
         return null;
     }

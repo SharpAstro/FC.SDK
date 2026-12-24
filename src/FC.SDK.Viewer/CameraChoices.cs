@@ -25,8 +25,9 @@ public sealed record DiscoveredCamera(TransportKind Transport, string Identifier
 /// </summary>
 /// <param name="OnUsb">
 /// The cameras on USB now, which come and go by themselves. Each has a place, and there is always one: a camera that leaves
-/// empties its place and the next one to arrive takes it, so no row moves under the pointer when a cable does. Null where
-/// nothing watches USB (macOS, or after the watch failed): a scan looks for them there.
+/// empties its place and the next one to arrive takes it, so unplugging a camera and plugging one in again moves no other
+/// row. A camera that finds every place taken gets a new one, which moves what is below. Null where nothing watches USB
+/// (macOS, or after the watch failed): a scan looks for them there.
 /// </param>
 /// <param name="Found">What the last scan found, on USB and on Wi-Fi.</param>
 public sealed record CameraChoices(ImmutableArray<DiscoveredCamera?>? OnUsb, ImmutableArray<DiscoveredCamera> Found)

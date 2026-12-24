@@ -78,6 +78,8 @@ macOS (Windows and Linux: next section).
   body that is switched off leaves the bus as well, and USB does not tell which it was.
 - **Not seen: a body on Windows whose driver was replaced for libusb** (WPD does not list it), and
   anything on macOS, where `CanWatchUsbCameras` is false.
+- **USB.Lib gets no logger here.** It names every device that comes or goes, often with its serial
+  number, and the viewer's log is what a bug reporter is asked for. `UsbCameraWatch` logs the Canon ones.
 - `UsbCameraWatchTests` runs it on a scripted bus and a fake clock. On a body:
   `FC.SDK.Diagnostics usb --connect` prints each change, how long after it was known, and whether a
   session opens at once.
@@ -718,9 +720,10 @@ event-stream property cache side by side, and writes a timestamped log of every 
 - **The cameras on USB list themselves** (`WatchUsb`); a scan is for Wi-Fi, for macOS, and for what the
   watch does not list. Both change `ViewerState.Cameras` from threads of their own while
   the render thread draws it, so it is an immutable `CameraChoices` swapped whole. A camera on USB has a
-  place, and one that leaves empties its place: no row moves under the pointer when a cable does. The
-  selection is a camera, not an index (`CameraChoicesTests`). When the connected camera leaves, its
-  connection is closed, because over WPD COM the viewer went on showing it as connected.
+  place, one that leaves empties its place, and the next to arrive takes it: unplugging a camera and
+  plugging one in again moves no other row, while a second camera beside it adds one. The selection is a
+  camera, not an index (`CameraChoicesTests`). When the connected camera leaves, its connection is
+  closed, because over WPD COM the viewer went on showing it as connected.
 - **An exposure is tracked separately from `BusyOperation`.** `TakePictureAsync` does not return
   until the body finishes the release — 2.1 s on a 450D — and the image arrives later still, via
   `ObjectAdded`. `ViewerState.Exposure` spans shutter-press to image-arrival and drives a ticking

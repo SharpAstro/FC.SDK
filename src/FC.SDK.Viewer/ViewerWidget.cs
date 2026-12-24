@@ -373,7 +373,7 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
         var selected = _state.SelectedCamera;
         if (cameras.OnUsb is { } onUsb)
         {
-            // An empty place keeps its row, so a camera plugged in or out moves no button that is under the pointer.
+            // An empty place keeps its row, so a camera that is unplugged and plugged in again moves no button under the pointer.
             var none = onUsb.All(camera => camera is null);
             rows.AddRange(onUsb.Select((camera, i) => camera is not null ? CameraRow(camera, i, selected)
                 : CameraText(none && i == 0 ? "No camera on USB. Plug one in." : "")));
