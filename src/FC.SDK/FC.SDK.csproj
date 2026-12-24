@@ -51,4 +51,14 @@
 	<PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.5" />
   </ItemGroup>
 
+  <!-- SharpAstro.Usb (sibling repo: USB.Lib) tells which cameras are plugged in or out. ProjectReference when the working
+       copy is checked out next to this repo. Detection lives in src/Directory.Build.props.
+       Override: dotnet build -p:UseLocalUsbLib=false -->
+  <ItemGroup Condition="'$(UseLocalUsbLib)' == 'true'">
+	<ProjectReference Include="..\..\..\USB.Lib\src\USB.Lib\USB.Lib.csproj" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(UseLocalUsbLib)' != 'true'">
+	<PackageReference Include="SharpAstro.Usb" Version="1.0.*" />
+  </ItemGroup>
+
 </Project>

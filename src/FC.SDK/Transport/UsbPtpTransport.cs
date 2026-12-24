@@ -8,7 +8,7 @@ namespace FC.SDK.Transport;
 internal sealed class UsbPtpTransport : IPtpTransport, IPtpDataInTransport
 {
     public const ushort CanonVendorId = 0x04A9;
-    private const byte PtpInterfaceClass = 0x06;
+    public const byte PtpInterfaceClass = 0x06;
 
     private readonly UsbDeviceFinder _finder;
     private readonly string _deviceId;
