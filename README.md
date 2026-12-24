@@ -205,6 +205,26 @@ because a run whose controls did not expose proves nothing:
 dotnet run --project src/FC.SDK.Diagnostics -- --help
 ```
 
+### Cameras plugged in and out
+
+`WatchUsbCamerasAsync` reports the Canon cameras on USB: first those already there, then each one that is plugged in or
+out, or switched on or off. A camera is reported once it can be connected to, and none is opened, so one another program
+is using is not disturbed. It works on Windows (cameras WPD lists) and Linux. On macOS `CanWatchUsbCameras` is false, and
+`EnumerateUsbCameras` still lists what is there.
+
+```csharp
+await foreach (var change in CanonCamera.WatchUsbCamerasAsync(ct))
+{
+    // Present (it was there already), Arrived or Left
+    Console.WriteLine($"{change.Kind}: {change.Camera.Name}");
+
+    // To connect, on Windows: await CanonCamera.ConnectWpdAutoAsync(change.Camera.WpdDeviceId)
+    // On Linux:                     CanonCamera.ConnectUsb(0x04A9, change.Camera.ProductId)
+}
+```
+
+`Left` also tells that a camera you are connected to is gone, which the WPD COM transport does not.
+
 ## Feature Matrix
 
 | Feature | FC.SDK | Canon.EDSDK (.NET) | Canon EDSDK.dll (native) |
@@ -219,6 +239,7 @@ dotnet run --project src/FC.SDK.Diagnostics -- --help
 | Manual focus (DriveLens) | yes | yes | yes |
 | Read/write ISO, Tv, Av | yes | yes | yes |
 | Event polling (GetEvent) | yes | yes | yes |
+| Told when a camera is plugged in | yes (Windows, Linux) | yes | yes |
 | Mirror lockup control | yes | yes | yes |
 | WPD (zero-install, Windows) | yes | no (wraps EDSDK.dll) | internally, not exposed |
 | USB (LibUsbDotNet, cross-plat) | yes | no | Windows only |

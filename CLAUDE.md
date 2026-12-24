@@ -56,7 +56,31 @@ still reopens the device on a second call.
 
 **`docs/edsdk-feature-gaps.md`** is the tracked list — read it before concluding that something is
 absent by design, and update it when a gap closes. Still open at 3.0: no PTP filesystem (six opcodes
-declared, zero uses), 31 of EDSDK's 234 property pairs mapped, no movie control, no hotplug.
+declared, zero uses), 31 of EDSDK's 234 property pairs mapped, no movie control, and no hotplug on
+macOS (Windows and Linux: next section).
+
+## Cameras plugged in and out
+
+`CanonCamera.WatchUsbCamerasAsync` (6.1) is `SharpAstro.Usb`'s watch over every USB device, the sibling
+`../USB.Lib`, with `Transport/UsbCameraWatch.cs` deciding which of them are Canon cameras and when.
+
+- **Canon's vendor id is not enough.** `0x04A9` is on its printers and scanners too. On Windows a camera
+  is one WPD lists, on Linux one with a PTP interface (class 06).
+- **A camera is on USB before it can be connected to.** On Windows its driver has to start, and be
+  installed in a socket the body is new to: done 0.3 to 0.5 s after the arrival on a 6D (measured in
+  USB.Lib, 2026-12-24). So the watch looks again every 250 ms, for 30 s, and reports the arrival then.
+  A device that never becomes a camera is never reported, and its leaving is not either.
+- **The WPD device id is the USB instance id, rewritten** (`\\?\`, `#` for `\`, the WPD interface class),
+  which is what ties the two lists together. A body that reports no USB serial (a 6D) has another id
+  in every socket: it is an address, not an identity. `ReadWpdIdentityAsync` reads which body it is.
+- **`Left` is how an unplugged camera is noticed over WPD COM**, which raises no `ConnectionLost`. Windows
+  records a hub pulled with a 6D on it 2.5 s late, so `Left` can come after the first failed command. A
+  body that is switched off leaves the bus as well, and USB does not tell which it was.
+- **Not seen: a body on Windows whose driver was replaced for libusb** (WPD does not list it), and
+  anything on macOS, where `CanWatchUsbCameras` is false.
+- `UsbCameraWatchTests` runs it on a scripted bus and a fake clock. On a body:
+  `FC.SDK.Diagnostics usb --connect` prints each change, how long after it was known, and whether a
+  session opens at once.
 
 ## Live-view magnification, verified on a 6D
 
@@ -691,6 +715,12 @@ event-stream property cache side by side, and writes a timestamped log of every 
   how this is checked. **The inspector's screenshot cannot show an HDR image**: on an scRGB window it
   reads the 8-bit layer, where the image's rectangle is a transparent hole (it looks white). Judge
   HDR on the panel; `FC_VIEWER_HDR=0` gives a capturable tone-mapped control.
+- **The cameras on USB list themselves** (`WatchUsb`); a scan is for Wi-Fi, for macOS, and for what the
+  watch does not list. Both change `ViewerState.Cameras` from threads of their own while
+  the render thread draws it, so it is an immutable `CameraChoices` swapped whole. A camera on USB has a
+  place, and one that leaves empties its place: no row moves under the pointer when a cable does. The
+  selection is a camera, not an index (`CameraChoicesTests`). When the connected camera leaves, its
+  connection is closed, because over WPD COM the viewer went on showing it as connected.
 - **An exposure is tracked separately from `BusyOperation`.** `TakePictureAsync` does not return
   until the body finishes the release — 2.1 s on a 450D — and the image arrives later still, via
   `ObjectAdded`. `ViewerState.Exposure` spans shutter-press to image-arrival and drives a ticking
@@ -834,6 +864,12 @@ graph resolves the same assembly from both a project and a package. Override wit
 `-p:UseLocalSiblings=false`, and check that override builds in **Debug** too, since that is the
 combination the `SIBLING_DEBUG_INSPECTORS` guard exists for.
 
+**`USB.Lib` has a switch of its own, `UseLocalUsbLib`**, which `-p:UseLocalSiblings=false` turns off too. It
+is not in the list above because that list must stay within tianwen's own (`src/Directory.Build.props`
+there), which has no USB.Lib: a tianwen build beside no USB.Lib clone would then take this repo's codecs
+from packages and its own from source. USB.Lib shares no assembly with the others, so it cannot make the
+graph half-local.
+
 `SIBLING_DEBUG_INSPECTORS` is defined in `src/Directory.Build.targets`, **not** `.props`:
 `Directory.Build.props` is imported before the SDK assigns `$(Configuration)` its default, so a
 `'$(Configuration)' == 'Debug'` test there reads empty on any build that did not pass `-c` explicitly —
@@ -960,7 +996,7 @@ and a value it does not know is a parse error rather than a quiet fall back to W
 listening fails after the 30 s connect budget, with the transport's message.
 
 Each experiment is a **System.CommandLine subcommand** (`matrix`, `diag`, `mlucheck`, `mluself`,
-`clack`, `evf`, `evfout`, `zoom`, `zoompix`, `pan`, `lens`), so `--help` is the list and a typo is an error. That last
+`clack`, `evf`, `evfout`, `zoom`, `zoompix`, `pan`, `lens`, `usb`), so `--help` is the list and a typo is an error. That last
 part is not cosmetic: the old `args.Contains("--evf")` dispatch treated an unrecognised argument as
 "no mode given" and therefore ran the **default** one, so a mistyped `--evff` fired the mirror-lockup
 matrix — minutes of shutter actuations — instead of reading a few properties.

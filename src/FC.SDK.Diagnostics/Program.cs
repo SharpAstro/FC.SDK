@@ -78,6 +78,10 @@ var secondsOpt = new Option<int>("--seconds")
     Description = "Stop after this many seconds. 0, the default, runs until Enter (or Ctrl+C).",
     DefaultValueFactory = _ => 0,
 };
+var connectOpt = new Option<bool>("--connect")
+{
+    Description = "Open and close a session with every camera reported, to see whether it can be connected to at once.",
+};
 var firstRowOpt = new Option<int>("--first") { Description = "First row of the body's C.Fn table (1-based).", DefaultValueFactory = _ => 1 };
 var rowsOpt = new Option<int>("--rows") { Description = "How many rows of the C.Fn table; 0, the default, goes to the end.", DefaultValueFactory = _ => 0 };
 var cfnValueOpt = new Option<uint?>("--value")
@@ -186,6 +190,7 @@ hostOpt.Recursive = releaseOpt.Recursive = transportOpt.Recursive = true;
     ("mlushot",  "TakePictureWithMirrorLockupAsync: does it deliver, and does it restore what it changed?", []),
     ("movie",    "Is the still/movie lever readable? Dump every property + LV record types; run per position.", [tagOpt, shootOpt]),
     ("watch",    "Hold a session open and print every change the body announces, C.Fn entries diffed. Changes nothing.", [secondsOpt]),
+    ("usb",      "Print every Canon camera plugged into USB or out, and how soon it was known. Needs no camera; opens none without --connect.", [secondsOpt, connectOpt]),
     ("cfnmenu",  "C.Fn writes on any body the catalog knows: write a value, draw the menu it should give, ask the operator; then restore.", [firstRowOpt, rowsOpt, cfnValueOpt, cfnWordOpt, cfnUnwritableOpt]),
     ("cfnwalk",  "R6 C.Fn: step through every value in menu order, the operator sets it, incoming data filed per step. Changes nothing.", [firstRowOpt, rowsOpt]),
 ];
@@ -250,6 +255,74 @@ string[]? only = parse.GetValue(onlyOpt) is { Length: > 0 } selectedRows ? selec
 var time = TimeProvider.System;
 var clock = ClockWatch.StartNew(time);
 var objects = new ConcurrentQueue<(TimeSpan At, uint Handle)>();
+
+// Ends after so many seconds, or with 0 at Enter (or Ctrl+C).
+CancellationTokenSource StopAfterOrAtEnter(int seconds)
+{
+    var stop = seconds > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(seconds), time) : new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+    if (seconds == 0 && !Console.IsInputRedirected)
+        _ = Task.Run(() => { Console.ReadLine(); stop.Cancel(); });
+    return stop;
+}
+
+// Before a camera is looked for: this one waits for a camera to be plugged in.
+if (mode is "usb")
+{
+    if (!CanonCamera.CanWatchUsbCameras)
+    {
+        Console.Error.WriteLine("Cameras on USB can be watched on Windows and Linux, not here.");
+        return 1;
+    }
+
+    var usbSeconds = parse.GetValue(secondsOpt);
+    Log(usbSeconds > 0
+        ? $"Watching USB for {usbSeconds} s. Plug a camera in or out now, or switch it on or off."
+        : "Watching USB. Plug a camera in or out now, or switch it on or off; press Enter here to stop.");
+    using var stop = StopAfterOrAtEnter(usbSeconds);
+    var factory = new CanonCameraFactory(Microsoft.Extensions.Logging.Abstractions.NullLogger<CanonCamera>.Instance, time);
+    try
+    {
+        await foreach (var change in factory.WatchUsbCamerasAsync(stop.Token))
+        {
+            var known = $"{change.At.ToLocalTime():HH:mm:ss.fff}, known {(time.GetUtcNow() - change.At).TotalSeconds:F2} s later";
+            Log($"{change.Camera.Name} (04A9:{change.Camera.ProductId:X4}, USB serial {change.Camera.SerialNumber ?? "none"}) " + change.Kind switch
+            {
+                CanonUsbChangeKind.Present => "is there",
+                CanonUsbChangeKind.Arrived => $"arrived at {known}",
+                _ => $"left at {known}",
+            });
+            Log($"  {change.Camera.InstanceId}");
+            if (change.Kind is not CanonUsbChangeKind.Left && parse.GetValue(connectOpt))
+                await OpenAndCloseAsync(factory, change.Camera, stop.Token);
+        }
+    }
+    catch (OperationCanceledException) { /* the time is up, or Enter */ }
+    catch (IOException ex)
+    {
+        Log($"The watch ended: {ex.Message}");
+        return 1;
+    }
+    return 0;
+}
+
+async Task OpenAndCloseAsync(CanonCameraFactory factory, CanonUsbCamera usb, CancellationToken ct)
+{
+    var took = ClockWatch.StartNew(time);
+    try
+    {
+        await using var body = OperatingSystem.IsWindows() && usb.WpdDeviceId is { } wpdDeviceId
+            ? await factory.ConnectWpdAutoAsync(wpdDeviceId, ct)
+            : factory.ConnectUsb(0x04A9, usb.ProductId);
+        var opened = await body.OpenSessionAsync(ct);
+        Log($"  OpenSession = {opened} after {took.Elapsed.TotalSeconds:F2} s: {body.Model}, serial {body.SerialNumber}, {body.TransportName}");
+        if (opened is EdsError.OK) Log($"  CloseSession = {await body.CloseSessionAsync(CancellationToken.None)}");
+    }
+    catch (Exception ex) when (ex is IOException or COMException or InvalidOperationException)
+    {
+        Log($"  no session after {took.Elapsed.TotalSeconds:F2} s: {ex.GetType().Name}: {ex.Message}");
+    }
+}
 
 // Paths written by the most recent CollectAsync. A mode that has to judge the pixels rather than the
 // response code needs the file, and threading a path back through every call site would churn eight
@@ -438,10 +511,7 @@ if (mode is "watch")
         lastCfn = now;
     }
 
-    using var stop = watchSeconds > 0 ? new CancellationTokenSource(TimeSpan.FromSeconds(watchSeconds), time) : new CancellationTokenSource();
-    Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
-    if (watchSeconds == 0 && !Console.IsInputRedirected)
-        _ = Task.Run(() => { Console.ReadLine(); stop.Cancel(); });
+    using var stop = StopAfterOrAtEnter(watchSeconds);
 
     try
     {
