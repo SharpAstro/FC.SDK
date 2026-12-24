@@ -29,7 +29,7 @@ public sealed class CanonCameraFactory(ILogger<CanonCamera> logger, TimeProvider
 
     /// <remarks>
     /// <para>
-    /// Connecting (<see cref="OpenSessionAsync"/> or <see cref="ConnectTransportAsync"/>) is bounded,
+    /// Connecting (<see cref="CanonCamera.OpenSessionAsync"/> or <see cref="CanonCamera.ConnectTransportAsync"/>) is bounded,
     /// and every way it fails is an <see cref="IOException"/> that says which step it was.
     /// </para>
     /// <para>

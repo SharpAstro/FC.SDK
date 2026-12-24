@@ -419,19 +419,30 @@ public class PtpIpTransportTests
     /// A Canon body leaves the network for 10 to 20 s after every session closes (issue #29), so a
     /// reconnect started then finds nobody. One connect bounded to 5 s, as 4.0 made it, failed 9 of 9
     /// on an EOS 6D and an EOS R6. The connect is retried until its budget is spent; here the port
-    /// refuses at first and starts listening a second later.
+    /// starts listening only once a second attempt is under way, so a single connect cannot pass. The
+    /// retry's own rules are in <see cref="PtpIpConnectTests"/>, on a scripted network.
     /// </summary>
     [Fact]
     public async Task AConnectIsRetriedUntilTheCameraIsBackOnTheNetwork()
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         var port = FreePort();
+        var triedAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0;
 
-        await using var transport = new PtpIpTransport("127.0.0.1", port, "test") { ConnectBudget = TimeSpan.FromSeconds(20) };
+        await using var transport = new PtpIpTransport("127.0.0.1", port, "test")
+        {
+            // Short, so that Windows cannot make up for a missing retry by sending the SYN again itself.
+            ConnectAttempt = TimeSpan.FromMilliseconds(200),
+            Dial = (host, toPort, ct) =>
+            {
+                if (Interlocked.Increment(ref attempts) == 2) triedAgain.SetResult();
+                return PtpIpTransport.DialAsync(host, toPort, ct);
+            },
+        };
         var connecting = transport.ConnectAsync(timeout.Token);
 
-        // The body comes back: real time, since the refusals before it are the socket's own.
-        await Task.Delay(TimeSpan.FromSeconds(1), timeout.Token);
+        await Task.WhenAny(triedAgain.Task, connecting).WaitAsync(timeout.Token);
         connecting.IsCompleted.ShouldBeFalse("the connect gave up, or went through, with nothing listening");
         var listener = new TcpListener(IPAddress.Loopback, port);
         listener.Start();
@@ -447,66 +458,73 @@ public class PtpIpTransportTests
     }
 
     /// <summary>
-    /// With nobody there for the whole budget the connect fails as an <see cref="IOException"/> that
-    /// says how often it tried and what to do, never as the socket's own exception: a refused connect
-    /// used to leave as a <see cref="SocketException"/>, which the ConnectWifi remarks did not name.
+    /// Every failure to connect is an <see cref="IOException"/> that says which step it was, as the
+    /// ConnectWifi remarks promise. A refused event connection used to leave as the socket's own
+    /// <see cref="SocketException"/>, and then as an IOException that did not name the step.
     /// </summary>
     [Fact]
-    public async Task AConnectNobodyAnswersFailsAtItsBudgetAsAnIOException()
+    public async Task ARefusedEventConnectionNamesTheStep()
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var port = FreePort();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var release = new TaskCompletionSource();
+        var camera = AcknowledgeTheCommandConnectionAsync(listener, release.Task, timeout.Token);
 
-        await using var transport = new PtpIpTransport("127.0.0.1", port, "test") { ConnectBudget = TimeSpan.FromSeconds(3) };
-        var failed = await Should.ThrowAsync<IOException>(() => transport.ConnectAsync(timeout.Token));
+        int connects = 0;
+        await using (var transport = new PtpIpTransport("127.0.0.1", port, "test")
+        {
+            // The refusal is scripted: a real one takes 2 s to come back on Windows.
+            Dial = (host, toPort, ct) => ++connects == 1
+                ? PtpIpTransport.DialAsync(host, toPort, ct)
+                : Task.FromException<TcpClient>(new SocketException((int)SocketError.ConnectionRefused)),
+        })
+        {
+            var failed = await Should.ThrowAsync<IOException>(() => transport.ConnectAsync(timeout.Token));
+            failed.Message.ShouldContain("opening the event connection failed");
+            failed.InnerException.ShouldBeOfType<SocketException>();
+        }
 
-        failed.Message.ShouldContain("attempts");
-        failed.Message.ShouldContain("off the network");
-        transport.IsConnected.ShouldBeFalse();
+        release.SetResult();
+        await camera;
+        listener.Stop();
     }
 
     /// <summary>
-    /// The budget may run out during the pause between two attempts, and a timer always fires a little
-    /// late, so the time left is then below zero. That is the end of the budget like any other: it used
-    /// to reach the next attempt as its timeout, which a <see cref="CancellationTokenSource"/> refuses
-    /// (or, at one millisecond, takes for "never").
+    /// A camera that takes the command connection and then closes it says nothing at all. That used to
+    /// read "Expected InitCommandAck, got 0".
     /// </summary>
     [Fact]
-    public async Task ABudgetThatRunsOutBetweenTwoAttemptsIsTheSameFailure()
+    public async Task ACameraThatHangsUpOnTheConnectionRequestIsSaidToHaveDoneSo()
     {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var port = FreePort();
-
-        // Attempts at 0 and 1 s, each over by 0.1 s; the pause after the second is cut to the 0.4 s left.
-        await using var transport = new PtpIpTransport("127.0.0.1", port, "test", timeProvider: new LateTimers())
-        {
-            ConnectAttempt = TimeSpan.FromMilliseconds(100),
-            ConnectBudget = TimeSpan.FromSeconds(1.5),
-        };
-        var failed = await Should.ThrowAsync<IOException>(() => transport.ConnectAsync(timeout.Token));
-
-        failed.Message.ShouldContain("(2 attempts)");
-    }
-
-    /// <summary>The system's clock with every timer 20 ms late, as a busy machine's are.</summary>
-    private sealed class LateTimers : TimeProvider
-    {
-        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
-            base.CreateTimer(callback, state, dueTime > TimeSpan.Zero ? dueTime + TimeSpan.FromMilliseconds(20) : dueTime, period);
-    }
-
-    /// <summary>The caller's token ends the retrying at once, as a cancellation.</summary>
-    [Fact]
-    public async Task TheCallersTokenEndsTheConnectRetries()
-    {
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        var port = FreePort();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var camera = HangUpAsync(listener, timeout.Token);
 
         await using var transport = new PtpIpTransport("127.0.0.1", port, "test");
-        using var gaveUp = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
-        gaveUp.CancelAfter(TimeSpan.FromMilliseconds(300));
+        var failed = await Should.ThrowAsync<IOException>(() => transport.ConnectAsync(timeout.Token));
 
-        await Should.ThrowAsync<OperationCanceledException>(() => transport.ConnectAsync(gaveUp.Token));
+        failed.Message.ShouldContain("the connection request failed: the camera closed the connection");
+        await camera;
+        listener.Stop();
+    }
+
+    private static async Task HangUpAsync(TcpListener listener, CancellationToken ct)
+    {
+        using var command = await listener.AcceptTcpClientAsync(ct);
+        (await ReadPacketAsync(command.GetStream(), ct)).Type.ShouldBe(PtpIpPacketType.InitCommandRequest);
+    }
+
+    private static async Task AcknowledgeTheCommandConnectionAsync(TcpListener listener, Task release, CancellationToken ct)
+    {
+        using var command = await listener.AcceptTcpClientAsync(ct);
+        var commandStream = command.GetStream();
+        (await ReadPacketAsync(commandStream, ct)).Type.ShouldBe(PtpIpPacketType.InitCommandRequest);
+        await commandStream.WriteAsync(Packet(PtpIpPacketType.InitCommandAck, new byte[4 + 16 + 2 + 4]), ct);
+        await release;
     }
 
     /// <summary>A loopback port nothing listens on: bound once to learn a free number, then let go.</summary>

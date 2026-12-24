@@ -82,6 +82,17 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
     private static readonly TimeSpan ConnectSpacing = TimeSpan.FromSeconds(1);
 
     /// <summary>
+    /// One TCP connect to the camera, for either connection. A seam so that the tests can say what the
+    /// network answers: a real refusal comes back at once on Linux and after 2 s on Windows, and no
+    /// loopback host can be off the network.
+    /// </summary>
+    internal Func<string, int, CancellationToken, Task<TcpClient>> Dial { get; init; } = DialAsync;
+
+    // Cancelled when the transport is disposed, which ends a connect in progress. It holds no timer,
+    // so there is nothing in it to dispose.
+    private readonly CancellationTokenSource _disposing = new();
+
+    /// <summary>
     /// How long the Init_Command_Ack may take. On a first connection the body shows a pairing prompt
     /// and answers only once the operator presses OK, so this bounds a person: the slowest pairings
     /// measured took 64.2 s on a 6D and 63.8 s on an R6, with OK pressed a minute late on purpose,
@@ -150,25 +161,16 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
         // CanonCamera.OpenSessionAsync connects it again. A second handshake opened a second command
         // connection the body never answered, and it dropped both a minute later.
         if (_connected) return;
+        ObjectDisposedException.ThrowIf(_disposing.IsCancellationRequested, this);
 
+        // Through a token, because a connection still being opened is in no field yet that a dispose
+        // could close: the connect went on after it, and a body that came back within the budget got a
+        // connection request from a transport nobody had any more.
+        using var ending = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposing.Token);
         try
         {
-            await HandshakeAsync(ct);
-        }
-        catch (SocketException ex)
-        {
-            // Every failure to connect is an IOException, as ConnectWifi says: a refused connect used
-            // to leave as the socket's own exception, which a caller catching IOException missed.
-            try
-            {
-                await CloseAsync();
-            }
-            catch
-            {
-                // As below: the handshake's own failure is the one to report.
-            }
-
-            throw new IOException($"PTP/IP {_host}:{_port}: {ex.Message}", ex);
+            await HandshakeAsync(ending.Token);
+            ending.Token.ThrowIfCancellationRequested();
         }
         catch
         {
@@ -183,6 +185,8 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
                 // The handshake's own failure is the one to report, not a failure to tidy up after it.
             }
 
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(_disposing.IsCancellationRequested, this);
             throw;
         }
 
@@ -195,20 +199,25 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
         // used to set, only apply to synchronous calls: with them a host that accepted the connection
         // and never answered kept OpenSession waiting for good (issue #29).
 
+        // Each connection is used through a local: a dispose meanwhile closes it and clears the field.
+
         // Step 1: Command connection, retried: the body may be off the network for some seconds.
-        _commandClient = await ConnectCommandAsync(ct);
-        _commandStream = _commandClient.GetStream();
+        var commandClient = await ConnectCommandAsync(ct);
+        _commandClient = commandClient;
+        var commandStream = commandClient.GetStream();
+        _commandStream = commandStream;
 
         // Step 2: Send Init_Command_Request, receive Init_Command_ACK
-        var initRequest = BuildInitCommandRequest();
-        await _commandStream.WriteAsync(initRequest, ct);
-
         var ackBuf = new byte[512];
-        int ackLen = await BoundedAsync(
-            token => new ValueTask<int>(ReadPtpIpPacketAsync(_commandStream, ackBuf, token)), PairingTimeout,
+        int ackLen = await BoundedAsync("the connection request", async token =>
+            {
+                await commandStream.WriteAsync(BuildInitCommandRequest(), token);
+                return await ReadAnswerAsync(commandStream, ackBuf, token);
+            }, PairingTimeout,
             $"PTP/IP {_host} did not answer the connection request within {Seconds(PairingTimeout)}. " +
             "If the camera still shows its pairing prompt, press OK there, start the camera's connection " +
-            "again and connect again; otherwise check the host.", ct);
+            "again and connect again. If it shows none, it may have left the network just after it took " +
+            "the connection, as a Canon body does after a session: connect again.", ct);
         var ackType = (PtpIpPacketType)BinaryPrimitives.ReadUInt32LittleEndian(ackBuf.AsSpan(4));
         if (ackType is PtpIpPacketType.InitFail)
             throw InitFailed(ackBuf, ackLen);
@@ -224,23 +233,26 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
         }
 
         // Step 3: Event connection
-        _eventClient = new TcpClient();
-        await BoundedAsync(
-            token => _eventClient.ConnectAsync(_host, _port, token), ConnectTimeout,
+        var eventClient = await BoundedAsync("opening the event connection",
+            token => Dial(_host, _port, token), ConnectTimeout,
             $"PTP/IP {_host}:{_port} did not accept the event connection within {Seconds(ConnectTimeout)}.", ct);
-        _eventStream = _eventClient.GetStream();
+        _eventClient = eventClient;
+        var eventStream = eventClient.GetStream();
+        _eventStream = eventStream;
 
         // Step 4: Send Init_Event_Request with ConnectionNumber
         var eventRequest = new byte[12];
         BinaryPrimitives.WriteUInt32LittleEndian(eventRequest, 12);
         BinaryPrimitives.WriteUInt32LittleEndian(eventRequest.AsSpan(4), (uint)PtpIpPacketType.InitEventRequest);
         BinaryPrimitives.WriteUInt32LittleEndian(eventRequest.AsSpan(8), connectionNumber);
-        await _eventStream.WriteAsync(eventRequest, ct);
 
         // Step 5: Receive Init_Event_ACK
         var eventAckBuf = new byte[64];
-        int eventAckLen = await BoundedAsync(
-            token => new ValueTask<int>(ReadPtpIpPacketAsync(_eventStream, eventAckBuf, token)), ConnectTimeout,
+        int eventAckLen = await BoundedAsync("the event connection's request", async token =>
+            {
+                await eventStream.WriteAsync(eventRequest, token);
+                return await ReadAnswerAsync(eventStream, eventAckBuf, token);
+            }, ConnectTimeout,
             $"PTP/IP {_host} did not acknowledge the event connection within {Seconds(ConnectTimeout)}.", ct);
         var eventAckType = (PtpIpPacketType)BinaryPrimitives.ReadUInt32LittleEndian(eventAckBuf.AsSpan(4));
         if (eventAckType is PtpIpPacketType.InitFail)
@@ -256,7 +268,7 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
     /// attempt that gets no answer within <see cref="ConnectAttempt"/>, and one the host refuses or
     /// cannot be reached for. See <see cref="ConnectBudget"/> for why a body is often not there.
     /// </summary>
-    private async Task<TcpClient> ConnectCommandAsync(CancellationToken ct)
+    internal async Task<TcpClient> ConnectCommandAsync(CancellationToken ct)
     {
         var started = _time.GetTimestamp();
         var left = ConnectBudget;
@@ -267,30 +279,24 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
             ct.ThrowIfCancellationRequested();
 
             var attemptStarted = _time.GetTimestamp();
-            var client = new TcpClient();
             try
             {
                 using var expiry = new CancellationTokenSource(left < ConnectAttempt ? left : ConnectAttempt, _time);
                 using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct, expiry.Token);
-                await client.ConnectAsync(_host, _port, bound.Token);
-                return client;
+                return await Dial(_host, _port, bound.Token);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
                 // No answer within the attempt: the body is away, or the host is not there at all.
-                client.Dispose();
             }
-            catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.TimedOut
-                                                 or SocketError.HostUnreachable or SocketError.NetworkUnreachable)
+            catch (SocketException ex) when (NobodyThere(ex.SocketErrorCode))
             {
-                // Refused: an R6 does that on its "target not found" screen. Unreachable: the link is down.
-                client.Dispose();
                 last = ex;
             }
-            catch
+            catch (SocketException ex)
             {
-                client.Dispose();
-                throw;
+                // Asking again would not change this one: a host name nobody knows, say.
+                throw Failed("opening the command connection", ex);
             }
 
             left = ConnectBudget - _time.GetElapsedTime(started);
@@ -315,27 +321,65 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
     }
 
     /// <summary>
-    /// Runs one handshake step under <paramref name="limit"/>. Running out of it is an
-    /// <see cref="IOException"/> saying what to do; the caller's own cancellation stays a cancellation.
+    /// What a connect fails with while the body is away or not waiting, so what is worth another try.
+    /// Refused: an R6 does that on its "target not found" screen. The rest say that the host or the
+    /// link to it is down, each system in its own way. HostDown is macOS's for a host on the local
+    /// network that does not answer, as far as we know: no Mac was at hand to see it. Linux says
+    /// HostUnreachable there, and on Windows the attempt runs into its bound.
+    /// </summary>
+    private static bool NobodyThere(SocketError error) => error is SocketError.ConnectionRefused or SocketError.TimedOut
+        or SocketError.HostUnreachable or SocketError.HostDown or SocketError.NetworkUnreachable or SocketError.NetworkDown;
+
+    /// <summary>What <see cref="Dial"/> does unless a test says otherwise.</summary>
+    internal static async Task<TcpClient> DialAsync(string host, int port, CancellationToken ct)
+    {
+        var client = new TcpClient();
+        try
+        {
+            await client.ConnectAsync(host, port, ct);
+            return client;
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Runs one handshake step under <paramref name="limit"/>. However it fails, it is an
+    /// <see cref="IOException"/> that says which step it was, as ConnectWifi promises: a refused
+    /// connect used to leave as the socket's own exception, which a caller catching IOException
+    /// missed. The caller's own cancellation stays a cancellation.
     /// </summary>
     private async Task<T> BoundedAsync<T>(
-        Func<CancellationToken, ValueTask<T>> step, TimeSpan limit, string timedOut, CancellationToken ct)
+        string step, Func<CancellationToken, Task<T>> run, TimeSpan limit, string timedOut, CancellationToken ct)
     {
         using var expiry = new CancellationTokenSource(limit, _time);
         using var bound = CancellationTokenSource.CreateLinkedTokenSource(ct, expiry.Token);
         try
         {
-            return await step(bound.Token);
+            return await run(bound.Token);
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
         {
             throw new IOException(timedOut, ex);
         }
+        catch (Exception ex) when (ex is SocketException or IOException)
+        {
+            throw Failed(step, ex);
+        }
     }
 
-    private async Task BoundedAsync(
-        Func<CancellationToken, ValueTask> step, TimeSpan limit, string timedOut, CancellationToken ct) =>
-        await BoundedAsync(async token => { await step(token); return true; }, limit, timedOut, ct);
+    private IOException Failed(string step, Exception ex) => new($"PTP/IP {_host}:{_port}: {step} failed: {ex.Message}", ex);
+
+    /// <summary>Reads the camera's answer to a handshake request. A connection closed instead is a failure.</summary>
+    private static async Task<int> ReadAnswerAsync(NetworkStream stream, byte[] buffer, CancellationToken ct)
+    {
+        int length = await ReadPtpIpPacketAsync(stream, buffer, ct);
+        bool whole = length >= PtpIpHeaderSize && length == BinaryPrimitives.ReadUInt32LittleEndian(buffer);
+        return whole ? length : throw new IOException("the camera closed the connection.");
+    }
 
     /// <summary>
     /// A Canon body pairs with the client GUID of its first connection and answers Init_Fail to any other
@@ -596,18 +640,19 @@ internal sealed class PtpIpTransport : IPtpTransport, IPtpDataInTransport
         return buf;
     }
 
-    public ValueTask DisposeAsync() => CloseAsync();
+    public async ValueTask DisposeAsync()
+    {
+        await _disposing.CancelAsync();
+        await CloseAsync();
+    }
 
+    // Each field is taken out before it is closed: a dispose and the connect it ends both come here.
     private async ValueTask CloseAsync()
     {
-        if (_commandStream is not null) await _commandStream.DisposeAsync();
-        if (_eventStream is not null) await _eventStream.DisposeAsync();
-        _commandClient?.Dispose();
-        _eventClient?.Dispose();
-        _commandStream = null;
-        _eventStream = null;
-        _commandClient = null;
-        _eventClient = null;
+        if (Interlocked.Exchange(ref _commandStream, null) is { } commandStream) await commandStream.DisposeAsync();
+        if (Interlocked.Exchange(ref _eventStream, null) is { } eventStream) await eventStream.DisposeAsync();
+        Interlocked.Exchange(ref _commandClient, null)?.Dispose();
+        Interlocked.Exchange(ref _eventClient, null)?.Dispose();
         _replies = null;
         _pendingCommand = null;
         _abandoned = null;
