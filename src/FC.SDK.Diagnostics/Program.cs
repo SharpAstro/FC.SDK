@@ -2807,17 +2807,25 @@ try
 }
 finally
 {
-    Log($"\nRestoring: MLU off = {await camera.SetMirrorLockupAsync(EdsMirrorUpSetting.Off)}");
+    try
+    {
+        Log($"\nRestoring: MLU off = {await camera.SetMirrorLockupAsync(EdsMirrorUpSetting.Off)}");
 
-    // Put back what was found, rather than a hardcoded 1/60 plus whatever ISO and aperture the run
-    // happened to end on. Writes of a value the body already holds answer DeviceBusy, which is
-    // harmless here and why these are logged rather than checked.
-    if (entryTv is { } restoreTv)
-        Log($"Restoring: Tv = {restoreTv} = {await camera.SetShutterSpeedAsync(restoreTv)}");
-    if (entryAv is { } restoreAv)
-        Log($"Restoring: Av = {restoreAv} = {await camera.SetApertureAsync(restoreAv)}");
-    if (entryIso is { } restoreIso)
-        Log($"Restoring: ISO = {restoreIso} = {await camera.SetISOAsync(restoreIso)}");
+        // Put back what was found, rather than a hardcoded 1/60 plus whatever ISO and aperture the run
+        // happened to end on. Writes of a value the body already holds answer DeviceBusy, which is
+        // harmless here and why these are logged rather than checked.
+        if (entryTv is { } restoreTv)
+            Log($"Restoring: Tv = {restoreTv} = {await camera.SetShutterSpeedAsync(restoreTv)}");
+        if (entryAv is { } restoreAv)
+            Log($"Restoring: Av = {restoreAv} = {await camera.SetApertureAsync(restoreAv)}");
+        if (entryIso is { } restoreIso)
+            Log($"Restoring: ISO = {restoreIso} = {await camera.SetISOAsync(restoreIso)}");
+    }
+    catch (Exception ex)
+    {
+        // A camera that is gone takes no settings back. The rest is done all the same, and what ended the run is what it ends with.
+        Log($"Not everything was put back, the camera may be gone ({ex.GetType().Name}: {ex.Message})");
+    }
     await camera.LetGoAsync(Log);
     Log($"Artefacts in {outDir}");
 }
