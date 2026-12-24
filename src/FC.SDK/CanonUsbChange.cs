@@ -6,10 +6,13 @@ public enum CanonUsbChangeKind
     /// <summary>It was plugged in already when the watch began.</summary>
     Present,
 
-    /// <summary>It was plugged in, or came back after its hub or its port was reset, and can be connected to.</summary>
+    /// <summary>It was plugged in or switched on, or came back after its hub or its port was reset, and can be connected to.</summary>
     Arrived,
 
-    /// <summary>It was unplugged, or dropped off the bus. A connection to it is dead, even if it comes straight back.</summary>
+    /// <summary>
+    /// It was unplugged or switched off, or dropped off the bus: USB does not tell which. A connection to it is dead, even if
+    /// it comes straight back.
+    /// </summary>
     Left,
 }
 

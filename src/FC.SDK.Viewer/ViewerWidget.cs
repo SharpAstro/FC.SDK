@@ -369,34 +369,20 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
             Button("Scan for cameras", "scan", _actions.Scan),
         ];
 
-        if (_state.Devices.Count == 0)
+        var cameras = _state.Cameras;
+        var selected = _state.SelectedCamera;
+        if (cameras.OnUsb is { } onUsb)
         {
-            rows.Add(Note("No cameras found yet."));
+            // An empty place keeps its row, so a camera plugged in or out moves no button that is under the pointer.
+            var none = onUsb.All(camera => camera is null);
+            rows.AddRange(onUsb.Select((camera, i) => camera is not null ? CameraRow(camera, i, selected)
+                : CameraText(none && i == 0 ? "No camera on USB. Plug one in." : "")));
         }
-        else
-        {
-            for (int i = 0; i < _state.Devices.Count; i++)
-            {
-                var index = i;
-                var device = _state.Devices[i];
-                var selected = i == _state.SelectedDeviceIndex;
-                var background = selected ? ViewerTheme.Palette.Selection : ViewerTheme.Palette.PanelBg;
-                rows.Add(Padded(Layout.Builder.Text(device.ToString(), SmallFontSize,
-                        selected ? ViewerTheme.Palette.HeaderText : ViewerTheme.Palette.DimText), 4f)
-                    .RowH(ViewerTheme.Metrics.ItemHeight)
-                    .Bg(background)
-                    .BgHover(ViewerTheme.Hover(background))
-                    .Radius(3f)
-                    .Clickable(new HitResult.ListItemHit("devices", index), _ =>
-                    {
-                        _state.SelectedDeviceIndex = index;
-                        _state.Invalidate();
-                    }));
-            }
-        }
+        rows.AddRange(cameras.Others.Select((camera, i) => CameraRow(camera, (cameras.OnUsb?.Length ?? 0) + i, selected)));
+        if (!cameras.All.Any() && cameras.OnUsb is null) rows.Add(CameraText("No cameras found yet."));
 
         rows.Add(Button(connected ? "Reconnect transport" : "Connect transport", "connect", _actions.Connect,
-            disabledReason: _state.SelectedDeviceIndex >= 0 ? null : "Select a camera first"));
+            disabledReason: selected is not null ? null : "Plug a camera in, or scan for one on Wi-Fi"));
         rows.Add(Button("Disconnect", "disconnect", _actions.Disconnect, needConnection,
             background: ViewerTheme.DangerBg));
 
@@ -877,6 +863,29 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
             .Radius(3f);
 
     private Layout.Node SectionHeader(string title) => SectionHeader(title, SmallFontSize - 1f);
+
+    /// <summary>One line of the camera list. Not dim: each says something a person can act on.</summary>
+    private Layout.Node CameraText(string text, bool isSelected = false) =>
+        Padded(Layout.Builder.Text(text, SmallFontSize,
+                isSelected ? ViewerTheme.Palette.HeaderText : ViewerTheme.Palette.BodyText), 4f)
+            .RowH(ViewerTheme.Metrics.ItemHeight);
+
+    /// <summary>One camera on offer. A click picks it for the next connect.</summary>
+    private Layout.Node CameraRow(DiscoveredCamera camera, int index, DiscoveredCamera? selected)
+    {
+        var isSelected = camera.IsSameAs(selected);
+        var background = isSelected ? ViewerTheme.Palette.Selection : ViewerTheme.Palette.PanelBg;
+        return CameraText(camera.ToString(), isSelected)
+            .Bg(background)
+            .BgHover(ViewerTheme.Hover(background))
+            .Radius(3f)
+            .WithTooltip(camera.ToString())
+            .Clickable(new HitResult.ListItemHit("devices", index), _ =>
+            {
+                _state.PickedCamera = camera;
+                _state.Invalidate();
+            });
+    }
 
     private Layout.Node Note(string text) =>
         Padded(Layout.Builder.Text(text, SmallFontSize - 1f, ViewerTheme.Palette.DimText), 3f)

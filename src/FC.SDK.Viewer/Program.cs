@@ -216,14 +216,18 @@ using var inspector = DebugInspector.Attach(loop, new DebugInspectorOptions
         writer.Set("status", state.StatusMessage);
         writer.Set("script", state.Script?.Name);
         writer.Set("scriptPrompt", state.Script?.Prompt?.Text);
-        writer.Set("devices", state.Devices.Count);
+        writer.Set("devices", state.Cameras.All.Count());
+        writer.Set("usbCameras", state.Cameras.OnUsb is { } onUsb ? $"{onUsb.Count(camera => camera is not null)}" : "not watched");
+        writer.Set("selectedCamera", state.SelectedCamera?.ToString());
         writer.Set("cachedProperties", state.RawProperties.Count);
     },
 });
 logger.LogInformation("Debug inspector listening on loopback port {Port}", inspector.Port);
 #endif
 
-// Start with a scan so the first thing on screen is the list of candidate cameras.
+// Start with the cameras on USB, which are listed as they come and go from here on, and a scan for the others, so the
+// first thing on screen is the list of candidate cameras.
+actions.WatchUsb();
 actions.Scan();
 actions.FindScripts(scriptFile);
 if (openFile is not null) actions.OpenFile(openFile);
