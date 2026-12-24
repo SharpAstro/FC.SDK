@@ -1,18 +1,8 @@
+using System.Collections.Immutable;
 using FC.SDK.Canon;
 using FC.SDK.Transport;
 
 namespace FC.SDK.Viewer;
-
-/// <summary>How the viewer reaches the camera.</summary>
-public enum TransportKind { Wpd, Usb, WiFi }
-
-/// <summary>A connectable camera the viewer found (or was told about).</summary>
-/// <param name="Identifier">WPD device ID, WiFi host, or the USB device path.</param>
-/// <param name="Usb">Populated for <see cref="TransportKind.Usb"/> so the exact device can be reopened.</param>
-public sealed record DiscoveredCamera(TransportKind Transport, string Identifier, string Label, UsbDeviceInfo? Usb = null)
-{
-    public override string ToString() => $"[{Transport}] {Label}";
-}
 
 /// <summary>The value the viewer last read for one control, and how that read went.</summary>
 public sealed record ControlReading(EdsError Error, uint Value, uint[]? AllowedValues)
@@ -65,8 +55,22 @@ public sealed record CustomFunctionTrial(uint FunctionId, int Word, uint Previou
 /// </summary>
 public sealed class ViewerState
 {
-    public List<DiscoveredCamera> Devices { get; } = [];
-    public int SelectedDeviceIndex { get; set; } = -1;
+    private CameraChoices _cameras = new(OnUsb: null, Found: []);
+
+    public CameraChoices Cameras => Volatile.Read(ref _cameras);
+
+    /// <summary>Changes the cameras on offer. Safe from any thread: a change made meanwhile is kept.</summary>
+    public void UpdateCameras(Func<CameraChoices, CameraChoices> change)
+    {
+        ImmutableInterlocked.Update(ref _cameras, change);
+        Invalidate();
+    }
+
+    /// <summary>The camera a person clicked or connected to, or null before they did either.</summary>
+    public DiscoveredCamera? PickedCamera { get; set; }
+
+    /// <inheritdoc cref="CameraChoices.Selected"/>
+    public DiscoveredCamera? SelectedCamera => Cameras.Selected(PickedCamera);
 
     public CanonCamera? Camera { get; set; }
     public DiscoveredCamera? ConnectedTo { get; set; }

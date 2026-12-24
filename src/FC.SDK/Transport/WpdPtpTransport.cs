@@ -533,13 +533,13 @@ internal sealed partial class WpdPtpTransport : IMtpExtTransport
     {
         IWpdDeviceManager manager;
         try { manager = WpdInterop.CreateInstance<IWpdDeviceManager>(WpdInterop.CLSID_PortableDeviceManager); }
-        catch { yield break; }
+        catch { return []; }
 
         manager.RefreshDeviceList();
 
         uint count = 0;
         manager.GetDevices(0, ref count);
-        if (count == 0) yield break;
+        if (count == 0) return [];
 
         // Manual marshalling: WPD fills an array of LPWSTR pointers
         var ptrs = new nint[(int)count];
@@ -553,14 +553,17 @@ internal sealed partial class WpdPtpTransport : IMtpExtTransport
             pinned.Free();
         }
 
-        for (var i = 0; i < (int)count; i++)
+        // All of them now and not as the caller walks: one that stops at the id it looks for would leave the rest unfreed.
+        // By the array's length and not by the count, in case a device plugged in between the two calls made that larger.
+        var ids = new List<string>(ptrs.Length);
+        foreach (var ptr in ptrs)
         {
-            if (ptrs[i] == 0) continue;
-            var id = Marshal.PtrToStringUni(ptrs[i]);
-            Marshal.FreeCoTaskMem(ptrs[i]);
-            if (!string.IsNullOrWhiteSpace(id))
-                yield return id;
+            if (ptr == 0) continue;
+            var id = Marshal.PtrToStringUni(ptr);
+            Marshal.FreeCoTaskMem(ptr);
+            if (!string.IsNullOrWhiteSpace(id)) ids.Add(id);
         }
+        return ids;
     }
 
     public static string? GetDeviceFriendlyName(string deviceId)

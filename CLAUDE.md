@@ -26,7 +26,7 @@ still reopens the device on a second call.
 
 - **`UsbPtpTransport`** — Cross-platform via LibUsbDotNet. Requires WinUSB driver on Windows (Zadig). Claims USB interface 0 (class 0x06 Still Image), uses Bulk-Out (EP2), Bulk-In (EP1), Interrupt-In (EP3). Canon VID = `0x04A9`.
 
-- **`PtpIpTransport`** — WiFi/TCP (CIPA DC-005). Two `TcpClient` connections to port 15740 (command + event). `PtpIpFraming` translates between `PtpSession`'s PTP containers and PTP/IP packets, which carry no container header and announce a data-out phase in the request itself; `PtpIpFramingTests` pins the byte layout. **A Canon body pairs with the client GUID** and answers `InitFail` to any other, so callers pass a persisted one to `ConnectWifi` (the viewer keeps its own under `%LOCALAPPDATA%\FC.SDK`). First connection requires on-camera pairing approval: the prompt appears within half a second and neither body times it out (nothing in 180 s on a 6D, issue #29), so the handshake has its own bounds: 5 s for each TCP connect and for `Init_Event_Ack` (measured at 17 ms or less), 120 s for `Init_Command_Ack`, which is the operator pressing OK (20.3 s the slowest measured; a paired 6D took 4.26 s on its first connection of a day). They go through a linked token: `TcpClient.ReceiveTimeout`/`SendTimeout` do nothing for async reads, which is why a silent host used to hang `OpenSession` for good. The camera is either its own AP at `192.168.0.1` or on a home network at a DHCP address, where the viewer's scan finds it with an SSDP M-SEARCH (`WifiDiscovery`) or offers the last host that connected. The scan sends three searches spread over its 3 s window (at 0, 1 and 2 s): sent back to back, 3 scans in 18 missed a camera that was there (issue #29), and whether the spread cures that has not been measured. A reply that goes silent for 60 s (`ReplyIdleTimeout`, idle rather than total so a 25 MB download is not cut) fails as an `IOException` and the link stays refused, since a late reply would answer the wrong command; an R6 once stopped answering mid live view and the viewer hung. **Once a request is on the wire its reply is read to the end, whoever stopped waiting.** A cancelled caller returns at once, the read goes on by itself, and the next command waits for it before writing anything; a reply nobody waits for may go silent for 5 s (`AbandonedReplyIdleTimeout`) before the link is refused. Before that a cancelled `GetEvent` left its reply in the stream and `CloseSession` read it as its own ("Expected PTP/IP Operation_Response, got StartDataPacket", 2 runs in 10 on a 6D, issue #29). PTP/IP is the only transport whose reply read honoured the caller's token, so the only one that needed this. For the same reason the event pump's stop waits up to 2 s for its `GetEvent` in flight before cancelling it, and `CloseSessionAsync` sends `CloseSession` even when the steps before it fail.
+- **`PtpIpTransport`** — WiFi/TCP (CIPA DC-005). Two `TcpClient` connections to port 15740 (command + event). `PtpIpFraming` translates between `PtpSession`'s PTP containers and PTP/IP packets, which carry no container header and announce a data-out phase in the request itself; `PtpIpFramingTests` pins the byte layout. **A Canon body pairs with the client GUID** and answers `InitFail` to any other, so callers pass a persisted one to `ConnectWifi` (the viewer keeps its own under `%LOCALAPPDATA%\FC.SDK`). First connection requires on-camera pairing approval: the prompt appears within half a second and neither body times it out (nothing in 180 s on a 6D, issue #29), so the handshake has its own bounds: 5 s for the event connection's TCP connect and its `Init_Event_Ack` (measured at 17 ms or less), 120 s for `Init_Command_Ack`, which is the operator pressing OK (64.2 s the slowest measured, pressed late on purpose; a paired 6D took 4.26 s on its first connection of a day). The prompt outlives that bound: pressing OK afterwards pairs the body, but its connection must be started again before the next connect, and the error says so. **The command connection's TCP connect is retried for 30 s** (`ConnectBudget`: 2 s attempts, at most one a second), because **a Canon body is off the network after every session**: a 6D drops its Wi-Fi link 0.7 to 1.5 s after a close for about 10.5 s, an R6 for about 19.5 s, and each repeats it every 70.7 s / 80.0 s while it waits, on its own clock (issue #29, 2026-11-15, home network only). 4.0's single 5 s connect failed every reconnect started within seconds of a close (0 of 9); the retry got 24 of 24. A refusing body (an R6 on its "target not found" screen) and an absent one look alike to a 2 s attempt on Windows, where a refusal takes 2.1 s to report, so the budget's `IOException` names both. Every failure to connect is an `IOException` that names its step, and none leaves as a `SocketException`. With nothing listening a connect fails after 30 s. Disposing the transport ends a connect in progress. **Not tried yet: a connect started in the first 2 s after a close**, while the body is still on the network (the earliest one measured started 2.5 s after). If the body takes that connection and then leaves, the retry is over and the connect waits the whole 120 s for an answer. They go through a linked token: `TcpClient.ReceiveTimeout`/`SendTimeout` do nothing for async reads, which is why a silent host used to hang `OpenSession` for good. The camera is either its own AP at `192.168.0.1` or on a home network at a DHCP address, where the viewer's scan finds it with an SSDP M-SEARCH (`WifiDiscovery`) or offers the last host that connected. The scan sends three searches spread over its 3 s window (at 0, 1 and 2 s). That costs nothing and cures nothing: 123 of 150 scans found a 6D that way against 118 back to back (issue #29). A scan misses a body that is off the network, as above, and the "(last connected)" row is what covers it. A reply that goes silent for 60 s (`ReplyIdleTimeout`, idle rather than total so a 25 MB download is not cut) fails as an `IOException` and the link stays refused, since a late reply would answer the wrong command; an R6 once stopped answering mid live view and the viewer hung. **Once a request is on the wire its reply is read to the end, whoever stopped waiting.** A cancelled caller returns at once, the read goes on by itself, and the next command waits for it before writing anything; a reply nobody waits for may go silent for 5 s (`AbandonedReplyIdleTimeout`) before the link is refused. Before that a cancelled `GetEvent` left its reply in the stream and `CloseSession` read it as its own ("Expected PTP/IP Operation_Response, got StartDataPacket", 2 runs in 10 on a 6D, issue #29). PTP/IP is the only transport whose reply read honoured the caller's token, so the only one that needed this. For the same reason the event pump's stop waits up to 2 s for its `GetEvent` in flight before cancelling it, and `CloseSessionAsync` sends `CloseSession` even when the steps before it fail.
 
 ### Protocol (`Protocol/`)
 
@@ -56,7 +56,33 @@ still reopens the device on a second call.
 
 **`docs/edsdk-feature-gaps.md`** is the tracked list — read it before concluding that something is
 absent by design, and update it when a gap closes. Still open at 3.0: no PTP filesystem (six opcodes
-declared, zero uses), 31 of EDSDK's 234 property pairs mapped, no movie control, no hotplug.
+declared, zero uses), 31 of EDSDK's 234 property pairs mapped, no movie control, and no hotplug on
+macOS (Windows and Linux: next section).
+
+## Cameras plugged in and out
+
+`CanonCamera.WatchUsbCamerasAsync` (6.1) is `SharpAstro.Usb`'s watch over every USB device, the sibling
+`../USB.Lib`, with `Transport/UsbCameraWatch.cs` deciding which of them are Canon cameras and when.
+
+- **Canon's vendor id is not enough.** `0x04A9` is on its printers and scanners too. On Windows a camera
+  is one WPD lists, on Linux one with a PTP interface (class 06).
+- **A camera is on USB before it can be connected to.** On Windows its driver has to start, and be
+  installed in a socket the body is new to: done 0.3 to 0.5 s after the arrival on a 6D (measured in
+  USB.Lib, 2026-12-24). So the watch looks again every 250 ms, for 30 s, and reports the arrival then.
+  A device that never becomes a camera is never reported, and its leaving is not either.
+- **The WPD device id is the USB instance id, rewritten** (`\\?\`, `#` for `\`, the WPD interface class),
+  which is what ties the two lists together. A body that reports no USB serial (a 6D) has another id
+  in every socket: it is an address, not an identity. `ReadWpdIdentityAsync` reads which body it is.
+- **`Left` is how an unplugged camera is noticed over WPD COM**, which raises no `ConnectionLost`. Windows
+  records a hub pulled with a 6D on it 2.5 s late, so `Left` can come after the first failed command. A
+  body that is switched off leaves the bus as well, and USB does not tell which it was.
+- **Not seen: a body on Windows whose driver was replaced for libusb** (WPD does not list it), and
+  anything on macOS, where `CanWatchUsbCameras` is false.
+- **USB.Lib gets no logger here.** It names every device that comes or goes, often with its serial
+  number, and the viewer's log is what a bug reporter is asked for. `UsbCameraWatch` logs the Canon ones.
+- `UsbCameraWatchTests` runs it on a scripted bus and a fake clock. On a body:
+  `FC.SDK.Diagnostics usb --connect` prints each change, how long after it was known, and whether a
+  session opens at once.
 
 ## Live-view magnification, verified on a 6D
 
@@ -695,6 +721,13 @@ event-stream property cache side by side, and writes a timestamped log of every 
   how this is checked. **The inspector's screenshot cannot show an HDR image**: on an scRGB window it
   reads the 8-bit layer, where the image's rectangle is a transparent hole (it looks white). Judge
   HDR on the panel; `FC_VIEWER_HDR=0` gives a capturable tone-mapped control.
+- **The cameras on USB list themselves** (`WatchUsb`); a scan is for Wi-Fi, for macOS, and for what the
+  watch does not list. Both change `ViewerState.Cameras` from threads of their own while
+  the render thread draws it, so it is an immutable `CameraChoices` swapped whole. A camera on USB has a
+  place, one that leaves empties its place, and the next to arrive takes it: unplugging a camera and
+  plugging one in again moves no other row, while a second camera beside it adds one. The selection is a
+  camera, not an index (`CameraChoicesTests`). When the connected camera leaves, its connection is
+  closed, because over WPD COM the viewer went on showing it as connected.
 - **An exposure is tracked separately from `BusyOperation`.** `TakePictureAsync` does not return
   until the body finishes the release — 2.1 s on a 450D — and the image arrives later still, via
   `ObjectAdded`. `ViewerState.Exposure` spans shutter-press to image-arrival and drives a ticking
@@ -840,6 +873,12 @@ graph resolves the same assembly from both a project and a package. Override wit
 `-p:UseLocalSiblings=false`, and check that override builds in **Debug** too, since that is the
 combination the `SIBLING_DEBUG_INSPECTORS` guard exists for.
 
+**`USB.Lib` has a switch of its own, `UseLocalUsbLib`**, which `-p:UseLocalSiblings=false` turns off too. It
+is not in the list above because that list must stay within tianwen's own (`src/Directory.Build.props`
+there), which has no USB.Lib: a tianwen build beside no USB.Lib clone would then take this repo's codecs
+from packages and its own from source. USB.Lib shares no assembly with the others, so it cannot make the
+graph half-local.
+
 `SIBLING_DEBUG_INSPECTORS` is defined in `src/Directory.Build.targets`, **not** `.props`:
 `Directory.Build.props` is imported before the SDK assigns `$(Configuration)` its default, so a
 `'$(Configuration)' == 'Debug'` test there reads empty on any build that did not pass `-c` explicitly —
@@ -934,7 +973,9 @@ sample): each takes one clock, hands it to `CanonCameraFactory` (the sample read
 `camera.TimeProvider`), and uses it for its own pauses, deadlines, timings and file-name dates, with
 `ClockWatch` (`src/Shared`, compiled into all three) standing in for `Stopwatch`. They still run on the
 system clock, against a real body; the point is one clock per run, and `NoWallClockTests` covers them.
-Not on a fake clock: the socket and pump-stop tests, whose I/O is real.
+Not on a fake clock: the socket and pump-stop tests, whose I/O is real. The connect retry is on
+one, over a scripted network (`PtpIpTransport.Dial`, `PtpIpConnectTests`): Windows sends a refused SYN
+again for 2 s by itself, so a test of it on real sockets passed there with no retry at all.
 
 **`src/FC.SDK.Sample` is the fastest way to exercise a body** — no GUI, one command, and it writes a
 `CanonDeviceReport` every run:
@@ -959,12 +1000,12 @@ dotnet run --project src/FC.SDK.Diagnostics -- evf [--host]
 **`--transport wifi:<host>` runs any of them over PTP/IP** instead of the first camera on USB, which is
 the default (`wpd`). It pairs under the viewer's own client GUID and name
 (`%LOCALAPPDATA%\FC.SDK\viewer-ptpip-client.guid`), so one pairing on the body serves both programs,
-and a value it does not know is a parse error rather than a quiet fall back to WPD. Checked only as
-far as a host with nothing listening, which fails in about 2 s with the socket's own message; not yet
-run against a body.
+and a value it does not know is a parse error rather than a quiet fall back to WPD. Run against a 6D
+(`pan`, 12 of 12 checks) and an R6 (`lens`, `script`) by the reporter of issue #29. A host with nothing
+listening fails after the 30 s connect budget, with the transport's message.
 
 Each experiment is a **System.CommandLine subcommand** (`matrix`, `diag`, `mlucheck`, `mluself`,
-`clack`, `evf`, `evfout`, `zoom`, `zoompix`, `pan`, `lens`), so `--help` is the list and a typo is an error. That last
+`clack`, `evf`, `evfout`, `zoom`, `zoompix`, `pan`, `lens`, `usb`), so `--help` is the list and a typo is an error. That last
 part is not cosmetic: the old `args.Contains("--evf")` dispatch treated an unrecognised argument as
 "no mode given" and therefore ran the **default** one, so a mistyped `--evff` fired the mirror-lockup
 matrix — minutes of shutter actuations — instead of reading a few properties.

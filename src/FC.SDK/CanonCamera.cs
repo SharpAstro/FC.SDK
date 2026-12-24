@@ -5,6 +5,7 @@ using PtpOperationCode = FC.SDK.Protocol.PtpOperationCode;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Runtime.Versioning;
+using SharpAstro.Usb;
 
 namespace FC.SDK;
 
@@ -28,12 +29,22 @@ public sealed class CanonCameraFactory(ILogger<CanonCamera> logger, TimeProvider
         new(new UsbPtpTransport(vendorId, productId), logger, timeProvider);
 
     /// <remarks>
-    /// Connecting (<see cref="OpenSessionAsync"/> or <see cref="ConnectTransportAsync"/>) is bounded.
-    /// The TCP connect and the event connection's acknowledgement get 5 s each. The body's answer to
-    /// the connection request gets 120 s, because on a first connection it shows a pairing prompt
-    /// and answers only once the operator presses OK (up to 20 s measured on an EOS 6D and an EOS R6);
-    /// the caller's token ends that wait sooner. Running out of any of them is an
-    /// <see cref="IOException"/> that says which step it was.
+    /// <para>
+    /// Connecting (<see cref="CanonCamera.OpenSessionAsync"/> or <see cref="CanonCamera.ConnectTransportAsync"/>) is bounded,
+    /// and every way it fails is an <see cref="IOException"/> that says which step it was.
+    /// </para>
+    /// <para>
+    /// <b>The TCP connect is retried for 30 s.</b> A Canon body leaves the network for 10 s (EOS 6D)
+    /// to 20 s (EOS R6) about a second after every session closes, and again about once a minute while
+    /// it waits, so a connect made then finds nobody. The retry waits that out. The cost is that a
+    /// host with nothing listening fails after 30 s; the caller's token ends it sooner.
+    /// </para>
+    /// <para>
+    /// The body's answer to the connection request gets 120 s, because on a first connection it shows
+    /// a pairing prompt and answers only once the operator presses OK (64 s measured, with OK pressed
+    /// late on purpose). The prompt stays on the camera after that runs out: pressing OK then pairs
+    /// it, but its connection has to be started again before the next connect.
+    /// </para>
     /// </remarks>
     /// <param name="clientGuid">
     /// The identity a Canon body pairs with. It refuses every other GUID afterwards, so persist one and
@@ -41,6 +52,10 @@ public sealed class CanonCameraFactory(ILogger<CanonCamera> logger, TimeProvider
     /// </param>
     public CanonCamera ConnectWifi(string host, string? clientName = null, Guid? clientGuid = null) =>
         new(new PtpIpTransport(host, clientName: clientName, clientGuid: clientGuid, timeProvider: timeProvider), logger, timeProvider);
+
+    /// <inheritdoc cref="CanonCamera.WatchUsbCamerasAsync(CancellationToken)"/>
+    public IAsyncEnumerable<CanonUsbChange> WatchUsbCamerasAsync(CancellationToken ct = default) =>
+        UsbCameraWatch.OnThisComputerAsync(logger, timeProvider ?? TimeProvider.System, ct);
 
     [SupportedOSPlatform("windows")]
     public CanonCamera ConnectWpd(string wpdDeviceId) =>
@@ -194,18 +209,55 @@ public sealed class CanonCamera : IAsyncDisposable
         new(new UsbPtpTransport(vendorId, productId), NullLogger<CanonCamera>.Instance);
 
     /// <remarks>
-    /// Connecting (<see cref="OpenSessionAsync"/> or <see cref="ConnectTransportAsync"/>) is bounded.
-    /// The TCP connect and the event connection's acknowledgement get 5 s each. The body's answer to
-    /// the connection request gets 120 s, because on a first connection it shows a pairing prompt
-    /// and answers only once the operator presses OK (up to 20 s measured on an EOS 6D and an EOS R6);
-    /// the caller's token ends that wait sooner. Running out of any of them is an
-    /// <see cref="IOException"/> that says which step it was.
+    /// <para>
+    /// Connecting (<see cref="OpenSessionAsync"/> or <see cref="ConnectTransportAsync"/>) is bounded,
+    /// and every way it fails is an <see cref="IOException"/> that says which step it was.
+    /// </para>
+    /// <para>
+    /// <b>The TCP connect is retried for 30 s.</b> A Canon body leaves the network for 10 s (EOS 6D)
+    /// to 20 s (EOS R6) about a second after every session closes, and again about once a minute while
+    /// it waits, so a connect made then finds nobody. The retry waits that out. The cost is that a
+    /// host with nothing listening fails after 30 s; the caller's token ends it sooner.
+    /// </para>
+    /// <para>
+    /// The body's answer to the connection request gets 120 s, because on a first connection it shows
+    /// a pairing prompt and answers only once the operator presses OK (64 s measured, with OK pressed
+    /// late on purpose). The prompt stays on the camera after that runs out: pressing OK then pairs
+    /// it, but its connection has to be started again before the next connect.
+    /// </para>
     /// </remarks>
     public static CanonCamera ConnectWifi(string host, string? clientName = null) =>
         new(new PtpIpTransport(host, clientName: clientName), NullLogger<CanonCamera>.Instance);
 
     public static IEnumerable<UsbDeviceInfo> EnumerateUsbCameras() =>
         UsbPtpTransport.Enumerate();
+
+    /// <summary>Whether <see cref="WatchUsbCamerasAsync"/> works here: on Windows and Linux, not on macOS.</summary>
+    public static bool CanWatchUsbCameras => UsbDevices.IsSupported;
+
+    /// <summary>
+    /// Reports every Canon camera on USB: first those already plugged in (<see cref="CanonUsbChangeKind.Present"/>), then each
+    /// one that is plugged in or out, until <paramref name="ct"/> is cancelled. Needs no scan beside it.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>A camera is reported once it can be connected to</b>, which on Windows is a moment after it was plugged in, when its
+    /// driver runs. Canon's printers and scanners are not reported.
+    /// </para>
+    /// <para>
+    /// The cameras are not opened, so one that another program is using is not disturbed. Only what is on USB is seen, by
+    /// WPD on Windows and by its PTP interface on Linux. A body on Wi-Fi is not, nor one on Windows whose driver was replaced
+    /// for libusb (<see cref="EnumerateUsbCameras"/> lists that one).
+    /// </para>
+    /// <para>
+    /// <see cref="CanonUsbChangeKind.Left"/> is also the way to learn that a connected camera was unplugged: the WPD COM
+    /// transport raises no <see cref="ConnectionLost"/>.
+    /// </para>
+    /// </remarks>
+    /// <exception cref="PlatformNotSupportedException"><see cref="CanWatchUsbCameras"/> is false.</exception>
+    /// <exception cref="IOException">The system stopped reporting its USB devices. The watch never just goes quiet.</exception>
+    public static IAsyncEnumerable<CanonUsbChange> WatchUsbCamerasAsync(CancellationToken ct = default) =>
+        UsbCameraWatch.OnThisComputerAsync(NullLogger.Instance, TimeProvider.System, ct);
 
     /// <summary>
     /// Creates a WPD (Windows Portable Devices) connection to a Canon camera.
