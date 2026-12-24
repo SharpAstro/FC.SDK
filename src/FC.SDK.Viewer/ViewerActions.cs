@@ -230,10 +230,18 @@ public sealed partial class ViewerActions(
 
         state.Camera = camera;
         state.ConnectedTo = device;
-        state.StatusMessage = $"Connected transport to {device.Label}. Open a session next.";
-        _logger.LogInformation("Transport connected: {Device}", device);
+
+        // Said before the wait, which over Wi-Fi is often a long one: this button closes a session
+        // that is open, and a Canon body then leaves the network for 10 to 20 s.
+        state.StatusMessage = device.Transport is TransportKind.WiFi
+            ? $"Connecting to {device.Label}. After a session a camera is off the network for 10 to 20 s."
+            : $"Connecting to {device.Label}.";
+        state.Invalidate();
 
         await camera.ConnectTransportAsync(ct);
+
+        state.StatusMessage = $"Connected transport to {device.Label}. Open a session next.";
+        _logger.LogInformation("Transport connected: {Device}", device);
 
         if (device.Transport is TransportKind.WiFi)
         {
