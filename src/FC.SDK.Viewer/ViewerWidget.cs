@@ -277,7 +277,9 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
                 Layout.Builder.Text(_state.IsBusy || queued > 0 ? _glyphs.Busy : " ", SmallFontSize, busyColor, TextAlign.Center)
                     .W(Layout.Sizing.Fixed(GlyphColumnWidth)).HStar(),
                 Layout.Builder.Text(busyText, SmallFontSize, busyColor).WStar(0.5f).HStar(),
-                Layout.Builder.Text(_state.StatusMessage, SmallFontSize, ViewerTheme.Palette.BodyText).WStar(2.4f).HStar(),
+                // Whole on hover: a failure's advice is at its end, and one line of this bar rarely holds it.
+                Layout.Builder.Text(_state.StatusMessage, SmallFontSize, ViewerTheme.Palette.BodyText).WStar(2.4f).HStar()
+                    .WithTooltip(_state.StatusMessage),
                 Layout.Builder.Text($"log → {logFile}", SmallFontSize, ViewerTheme.Palette.DimText).WStar(0.9f).HStar())
             .WithGap(ViewerTheme.Metrics.Padding)
             .Pad(ViewerTheme.Metrics.Padding)
@@ -285,18 +287,12 @@ public sealed class ViewerWidget : PixelWidgetBase<VulkanContext>
     }
 
     /// <summary>
-    /// The due tooltip, as a card hung under the rect the pointer rests on. Anchored placement clamps it
-    /// into the window, so a tooltip on the right-hand panel is not pushed off screen.
+    /// The due tooltip, beside the rect the pointer rests on, painted by DIR.Lib's one tooltip painter: a
+    /// long text wraps, and the box stays inside the window and opens upwards at its lower edge.
     /// </summary>
     private Layout.Node TooltipCard(TooltipRequest tooltip) =>
-        Layout.Builder.AnchoredTo(tooltip.Anchor,
-            Layout.Builder.HStack(
-                    Layout.Builder.Text(tooltip.Text, SmallFontSize, ViewerTheme.Palette.HeaderText).WAuto().HAuto())
-                .Pad(6f, 3f)
-                .Bg(ViewerTheme.TooltipBg)
-                .Radius(3f),
-            Layout.DockSide.Bottom,
-            margin: 3f);
+        Layout.Builder.Tooltip(tooltip, new Layout.TooltipStyle(
+            ViewerTheme.TooltipBg, ViewerTheme.Palette.HeaderText, Border: ViewerTheme.Palette.DimText, SmallFontSize));
 
     // ---------------------------------------------------------------- fill routing
 

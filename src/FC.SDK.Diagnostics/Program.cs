@@ -305,10 +305,10 @@ catch (COMException ex)
     await camera.DisposeAsync();
     return 1;
 }
-catch (Exception ex) when (ex is IOException or System.Net.Sockets.SocketException)
+catch (IOException ex)
 {
-    // PTP/IP: no route, nothing listening, a pairing nobody confirmed, or a GUID the body refuses.
-    // The transport's own message says which and what to do.
+    // PTP/IP: the body off the network or not waiting, a pairing nobody confirmed, or a GUID the
+    // body refuses. Every one is an IOException, and the transport's message says which and what to do.
     Log($"OpenSession: {ex.Message}");
     await camera.DisposeAsync();
     return 1;
@@ -1856,7 +1856,11 @@ try
         // SetEvfZoomPositionAsync with its default verify, timed, then judged on record 13 (the
         // magnifier) in a frame read after it returned. At 1x the settle used to wait on record 18,
         // which does not move there, so every 1x pan ran the 3 s timeout out (issue #21). P1-P4 pass
-        // under 700 ms, the most any pan took over WPD on a 6D or an R6 (raw ioctl and COM). In P1-P4
+        // under 700 ms, the most any pan took over WPD on a 6D or an R6 (raw ioctl and COM). It is
+        // WPD's bound. Over PTP/IP a pan returns after a few frame fetches, and a fetch grows with the
+        // JPEG: on a 6D a lit scene (177 KB frames) took up to 787 ms where the same scene with the lens
+        // cap on (113 KB) stayed under 692 ms, and 999 ms was seen (issue #29). Record 13 was exact in
+        // 180 of 180 of those pans, so over Wi-Fi a "slow" here is the scene, not a fault. In P1-P4
         // each target differs from the position before it, so a frame from before the move cannot
         // pass for the landing; P5 is the case where it can (issue #30). C1 and C5 check that the
         // centring after each verified zoom landed, which is what the advice for the R6's drop after

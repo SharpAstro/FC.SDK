@@ -415,6 +415,128 @@ public class PtpIpTransportTests
         await release;
     }
 
+    /// <summary>
+    /// A Canon body leaves the network for 10 to 20 s after every session closes (issue #29), so a
+    /// reconnect started then finds nobody. One connect bounded to 5 s, as 4.0 made it, failed 9 of 9
+    /// on an EOS 6D and an EOS R6. The connect is retried until its budget is spent; here the port
+    /// starts listening only once a second attempt is under way, so a single connect cannot pass. The
+    /// retry's own rules are in <see cref="PtpIpConnectTests"/>, on a scripted network.
+    /// </summary>
+    [Fact]
+    public async Task AConnectIsRetriedUntilTheCameraIsBackOnTheNetwork()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var port = FreePort();
+        var triedAgain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int attempts = 0;
+
+        await using var transport = new PtpIpTransport("127.0.0.1", port, "test")
+        {
+            // Short, so that Windows cannot make up for a missing retry by sending the SYN again itself.
+            ConnectAttempt = TimeSpan.FromMilliseconds(200),
+            Dial = (host, toPort, ct) =>
+            {
+                if (Interlocked.Increment(ref attempts) == 2) triedAgain.SetResult();
+                return PtpIpTransport.DialAsync(host, toPort, ct);
+            },
+        };
+        var connecting = transport.ConnectAsync(timeout.Token);
+
+        await Task.WhenAny(triedAgain.Task, connecting).WaitAsync(timeout.Token);
+        connecting.IsCompleted.ShouldBeFalse("the connect gave up, or went through, with nothing listening");
+        var listener = new TcpListener(IPAddress.Loopback, port);
+        listener.Start();
+        var camera = AcceptHandshakeAsync(listener, timeout.Token);
+
+        await connecting;
+        transport.IsConnected.ShouldBeTrue();
+
+        var (command, events) = await camera;
+        command.Dispose();
+        events.Dispose();
+        listener.Stop();
+    }
+
+    /// <summary>
+    /// Every failure to connect is an <see cref="IOException"/> that says which step it was, as the
+    /// ConnectWifi remarks promise. A refused event connection used to leave as the socket's own
+    /// <see cref="SocketException"/>, and then as an IOException that did not name the step.
+    /// </summary>
+    [Fact]
+    public async Task ARefusedEventConnectionNamesTheStep()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var release = new TaskCompletionSource();
+        var camera = AcknowledgeTheCommandConnectionAsync(listener, release.Task, timeout.Token);
+
+        int connects = 0;
+        await using (var transport = new PtpIpTransport("127.0.0.1", port, "test")
+        {
+            // The refusal is scripted: a real one takes 2 s to come back on Windows.
+            Dial = (host, toPort, ct) => ++connects == 1
+                ? PtpIpTransport.DialAsync(host, toPort, ct)
+                : Task.FromException<TcpClient>(new SocketException((int)SocketError.ConnectionRefused)),
+        })
+        {
+            var failed = await Should.ThrowAsync<IOException>(() => transport.ConnectAsync(timeout.Token));
+            failed.Message.ShouldContain("opening the event connection failed");
+            failed.InnerException.ShouldBeOfType<SocketException>();
+        }
+
+        release.SetResult();
+        await camera;
+        listener.Stop();
+    }
+
+    /// <summary>
+    /// A camera that takes the command connection and then closes it says nothing at all. That used to
+    /// read "Expected InitCommandAck, got 0".
+    /// </summary>
+    [Fact]
+    public async Task ACameraThatHangsUpOnTheConnectionRequestIsSaidToHaveDoneSo()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var camera = HangUpAsync(listener, timeout.Token);
+
+        await using var transport = new PtpIpTransport("127.0.0.1", port, "test");
+        var failed = await Should.ThrowAsync<IOException>(() => transport.ConnectAsync(timeout.Token));
+
+        failed.Message.ShouldContain("the connection request failed: the camera closed the connection");
+        await camera;
+        listener.Stop();
+    }
+
+    private static async Task HangUpAsync(TcpListener listener, CancellationToken ct)
+    {
+        using var command = await listener.AcceptTcpClientAsync(ct);
+        (await ReadPacketAsync(command.GetStream(), ct)).Type.ShouldBe(PtpIpPacketType.InitCommandRequest);
+    }
+
+    private static async Task AcknowledgeTheCommandConnectionAsync(TcpListener listener, Task release, CancellationToken ct)
+    {
+        using var command = await listener.AcceptTcpClientAsync(ct);
+        var commandStream = command.GetStream();
+        (await ReadPacketAsync(commandStream, ct)).Type.ShouldBe(PtpIpPacketType.InitCommandRequest);
+        await commandStream.WriteAsync(Packet(PtpIpPacketType.InitCommandAck, new byte[4 + 16 + 2 + 4]), ct);
+        await release;
+    }
+
+    /// <summary>A loopback port nothing listens on: bound once to learn a free number, then let go.</summary>
+    private static int FreePort()
+    {
+        var probe = new TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
     /// <summary>The camera's side of the four-way handshake. The caller owns both connections.</summary>
     private static async Task<(TcpClient Command, TcpClient Events)> AcceptHandshakeAsync(TcpListener listener, CancellationToken ct)
     {
