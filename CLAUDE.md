@@ -810,7 +810,9 @@ for output in [EvfOutputDevice.PC, EvfOutputDevice.TFT | EvfOutputDevice.PC] {
   script with `CanonScriptCamera` (about 20 frames a second, no viewer loop in the way), prompts at
   the terminal with a beep (Enter / s / a, or y / n / a), and writes the transcript beside its other
   artefacts. `--check` parses only and needs no camera. Exit code 0 passed, 1 failed or stopped,
-  2 the script did not parse. With stdin redirected nobody can answer: a `confirm` is recorded as
+  2 the script did not parse. A camera that goes away during a run stops it like any failure, and the
+  transcript is still written (`CameraExit`, `src/Shared`; until 2026-12-24 closing the dead session
+  ended the program first). With stdin redirected nobody can answer: a `confirm` is recorded as
   skipped and an `ask` stops the run, since an answer nobody gave must not be written down as "no".
   Unlike the experiments it sets nothing up: no capture destination, no drive mode.
 - The grammar is `ScriptGrammar.lalr.yaml`, compiled by LALR.CC's source generator at build time

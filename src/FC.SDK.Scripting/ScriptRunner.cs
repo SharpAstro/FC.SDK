@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using FC.SDK.Canon;
 
 namespace FC.SDK.Scripting;
@@ -60,7 +61,7 @@ public sealed class ScriptRunner(IScriptCamera camera, IScriptHost host, TimePro
         {
             stopped = "cancelled";
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        catch (Exception ex) when (IsCameraFailure(ex))
         {
             // The link dropped, or the camera layer refused outright. The transcript up to here is
             // still the evidence, so it is kept and the reason recorded.
@@ -74,7 +75,7 @@ public sealed class ScriptRunner(IScriptCamera camera, IScriptHost host, TimePro
                 var err = await camera.StopLiveViewAsync(CancellationToken.None);
                 Record(0, "cleanup: stop-liveview", err is EdsError.OK ? ScriptOutcome.Info : ScriptOutcome.Fail, err.ToString());
             }
-            catch (Exception ex) when (ex is IOException or InvalidOperationException)
+            catch (Exception ex) when (IsCameraFailure(ex))
             {
                 Record(0, "cleanup: stop-liveview", ScriptOutcome.Fail, ex.Message);
             }
@@ -82,6 +83,12 @@ public sealed class ScriptRunner(IScriptCamera camera, IScriptHost host, TimePro
 
         return new ScriptRunResult([.. _steps], stopped);
     }
+
+    /// <summary>
+    /// What a camera that has gone throws. Which one depends on the transport: a <see cref="COMException"/> is a plain
+    /// command's over WPD COM, where the commands with a data phase answer an error code instead.
+    /// </summary>
+    private static bool IsCameraFailure(Exception ex) => ex is IOException or InvalidOperationException or COMException;
 
     private async Task RunBlockAsync(IReadOnlyList<Stmt> statements, CancellationToken ct)
     {
