@@ -24,8 +24,9 @@ A further flight on the same issue takes a letter, a to e (`FCS65a`).
 - What a plane can prove: the raw decoders (`FC.SDK.Raw`), the wire formats, the command gate, the script parser and
   runner over a fake camera, and a binding change that can be read off the code.
 - Sibling clones are not yours, and a plane cannot see them. `UseLocalSiblings` looks for `Codecs`, `DIR.Lib`,
-  `SdlVulkan.Renderer` and `AppShell` beside the repo, which from a plane is `.claude/worktrees/`, where none lives. So a
-  plane restores the pinned packages, as CI does. A change one of them must make is its own flight in that repo:
+  `SdlVulkan.Renderer` and `AppShell` beside the repo (`UseLocalUsbLib` for `USB.Lib`), which from a plane is
+  `.claude/worktrees/`, where none lives. So a plane restores the pinned packages, as CI does. A change one of them must
+  make is its own flight in that repo:
   `pilot follow-up <owner/name> --title ...`, never `gh issue create`.
 - Its consumer, `tianwen`, cannot be built from a plane: a change's effect on it is named in the report, not checked.
 - No display is reachable from a plane. The viewer is built, not run.

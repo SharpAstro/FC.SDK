@@ -1,5 +1,6 @@
 using FC.SDK.Canon;
 using FC.SDK.Raw;
+using FC.SDK.Transport;
 using Microsoft.Extensions.Logging;
 using SharpAstro.Jpeg;
 
@@ -59,6 +60,7 @@ public sealed partial class ViewerActions(
     private CancellationTokenSource? _running;
     private readonly ILogger _logger = loggerFactory.CreateLogger("Viewer");
     private Task? _liveViewLoop;
+    private Task? _usbWatch;
 
     // Single-flight guard for DisconnectCoreAsync — see its doc comment.
     private readonly Lock _teardownLock = new();
@@ -146,33 +148,119 @@ public sealed partial class ViewerActions(
 
     // --- Discovery and connection ---
 
+    /// <summary>
+    /// Keeps the list of cameras on USB for as long as the viewer runs. A camera that is plugged in is added once it can be
+    /// connected to. One that is unplugged is dropped, and a connection to it is closed: over WPD COM nothing else says that
+    /// it is dead.
+    /// </summary>
+    public void WatchUsb()
+    {
+        if (!CanonCamera.CanWatchUsbCameras)
+        {
+            _logger.LogInformation("USB cameras are not watched on this system; a scan looks for them");
+            return;
+        }
+
+        state.UpdateCameras(cameras => cameras.WatchingUsb());
+        _usbWatch = Task.Run(async () =>
+        {
+            var factory = new CanonCameraFactory(loggerFactory.CreateLogger<CanonCamera>(), _time);
+            try
+            {
+                await foreach (var change in factory.WatchUsbCamerasAsync(_shutdown.Token))
+                    OnUsbChange(change);
+            }
+            catch (OperationCanceledException)
+            {
+                // The viewer is closing.
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "The watch for cameras on USB ended");
+                state.StatusMessage = $"Cameras on USB are no longer noticed by themselves ({ex.Message}). Scan to look for them.";
+                state.UpdateCameras(cameras => cameras with { OnUsb = null });
+            }
+        });
+    }
+
+    private void OnUsbChange(CanonUsbChange change)
+    {
+        var camera = change.Camera.WpdDeviceId is { } wpdDeviceId
+            ? new DiscoveredCamera(TransportKind.Wpd, wpdDeviceId, change.Camera.Name)
+            : ByLibUsb(new UsbDeviceInfo(CanonVendorId, change.Camera.ProductId, "Canon", change.Camera.Name,
+                change.Camera.SerialNumber ?? "", change.Camera.InstanceId));
+        _logger.LogInformation("USB camera {Change} at {At:HH:mm:ss.fff}: {Camera} ({Identifier})",
+            change.Kind, change.At.ToLocalTime(), camera, camera.Identifier);
+
+        if (change.Kind is not CanonUsbChangeKind.Left)
+        {
+            if (change.Kind is CanonUsbChangeKind.Arrived) state.StatusMessage = $"{camera.Label} was plugged in or switched on.";
+            state.UpdateCameras(cameras => cameras.PluggedIn(camera));
+            return;
+        }
+
+        state.UpdateCameras(cameras => cameras.Unplugged(camera));
+        if (!camera.IsSameAs(state.ConnectedTo))
+        {
+            state.StatusMessage = $"{camera.Label} was unplugged or switched off.";
+            state.Invalidate();
+            return;
+        }
+
+        CancelRunning($"{camera.Label} left USB");
+        Enqueue("Close the connection to the camera that left USB", async _ =>
+        {
+            // Asked again: a connection made while this waited its turn may be to another camera.
+            if (!camera.IsSameAs(state.ConnectedTo)) return;
+            await DisconnectCoreAsync();
+            state.StatusMessage = $"{camera.Label} was unplugged or switched off: connection closed. Connect again when it is back.";
+        });
+    }
+
+    private const ushort CanonVendorId = 0x04A9;
+
+    private static DiscoveredCamera ByLibUsb(UsbDeviceInfo usb)
+    {
+        var serial = usb.SerialNumber is { Length: > 0 } number ? $" ({number})" : "";
+        return new DiscoveredCamera(TransportKind.Usb, usb.DevicePath,
+            $"{usb.Product}{serial} VID_{usb.VendorId:X4}&PID_{usb.ProductId:X4}", usb);
+    }
+
     public void Scan() => Enqueue("Scan for cameras", async ct =>
     {
-        state.Devices.Clear();
-
+        // Beside the watch too, which lists a camera only once: here a person finds one that the watch has given up on.
+        var onUsb = new List<DiscoveredCamera>();
         if (OperatingSystem.IsWindows())
         {
             foreach (var (deviceId, friendlyName) in CanonCamera.EnumerateWpdCameras())
             {
-                state.Devices.Add(new DiscoveredCamera(TransportKind.Wpd, deviceId, friendlyName));
+                onUsb.Add(new DiscoveredCamera(TransportKind.Wpd, deviceId, friendlyName));
                 _logger.LogInformation("WPD: {Name} ({DeviceId})", friendlyName, deviceId);
             }
         }
 
-        try
+        // On Windows libusb lists only a body whose driver was replaced for it, which WPD does not. On Linux it lists the
+        // cameras of the watch, under other names, so each would be there twice.
+        if (OperatingSystem.IsWindows() || state.Cameras.OnUsb is null)
         {
-            foreach (var usb in CanonCamera.EnumerateUsbCameras())
+            try
             {
-                var label = $"{usb.Product} ({usb.SerialNumber}) VID_{usb.VendorId:X4}&PID_{usb.ProductId:X4}";
-                state.Devices.Add(new DiscoveredCamera(TransportKind.Usb, usb.DevicePath, label, usb));
-                _logger.LogInformation("USB: {Label}", label);
+                foreach (var usb in CanonCamera.EnumerateUsbCameras())
+                {
+                    var camera = ByLibUsb(usb);
+                    onUsb.Add(camera);
+                    _logger.LogInformation("USB: {Label}", camera.Label);
+                }
+            }
+            catch (Exception ex)
+            {
+                // No WinUSB driver bound is the normal case on Windows: WPD covers it.
+                _logger.LogDebug("USB enumeration unavailable: {Message}", ex.Message);
             }
         }
-        catch (Exception ex)
-        {
-            // No WinUSB driver bound is the normal case on Windows — WPD covers it.
-            _logger.LogDebug("USB enumeration unavailable: {Message}", ex.Message);
-        }
+
+        // Now, not with the Wi-Fi ones: those take seconds, and a camera can be unplugged meanwhile.
+        state.UpdateCameras(cameras => cameras with { Found = [.. onUsb, .. cameras.Found.Where(IsOnWifi)] });
 
         // A body on a home network has whatever address DHCP gave it: look for it over SSDP, then offer
         // the last host that worked. The camera's own AP always answers on 192.168.0.1.
@@ -190,12 +278,14 @@ public sealed partial class ViewerActions(
             wifiHosts.Add((lastHost, $"{lastHost} (last connected)"));
         wifiHosts.Add(("192.168.0.1", "192.168.0.1 (camera AP)"));
 
-        foreach (var (host, label) in wifiHosts.DistinctBy(h => h.Host))
-            state.Devices.Add(new DiscoveredCamera(TransportKind.WiFi, host, label));
+        var onWifi = wifiHosts.DistinctBy(h => h.Host).Select(h => new DiscoveredCamera(TransportKind.WiFi, h.Host, h.Label)).ToArray();
+        state.UpdateCameras(cameras => cameras with { Found = [.. cameras.Found.Where(camera => !IsOnWifi(camera)), .. onWifi] });
 
-        if (state.Devices.Count > 0 && state.SelectedDeviceIndex < 0) state.SelectedDeviceIndex = 0;
-        state.StatusMessage = $"Found {state.Devices.Count} candidate connection(s).";
-        _logger.LogInformation("Scan complete: {Count} candidates", state.Devices.Count);
+        var count = state.Cameras.All.Count();
+        state.StatusMessage = $"Found {count} candidate connection(s).";
+        _logger.LogInformation("Scan complete: {Count} candidates", count);
+
+        static bool IsOnWifi(DiscoveredCamera camera) => camera.Transport is TransportKind.WiFi;
     });
 
     private static string LastWifiHostPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FC.SDK", "viewer-wifi-host.txt");
@@ -205,15 +295,16 @@ public sealed partial class ViewerActions(
 
     public void Connect() => Enqueue("Connect", async ct =>
     {
-        if (state.SelectedDeviceIndex < 0 || state.SelectedDeviceIndex >= state.Devices.Count)
+        if (state.SelectedCamera is not { } device)
         {
-            state.StatusMessage = "Select a camera first.";
+            state.StatusMessage = "There is no camera to connect to. Plug one in, or scan for one on Wi-Fi.";
             return;
         }
 
+        // Connecting to the camera that was offered first is a choice too: one plugged in later must not take its place.
+        state.PickedCamera = device;
         await DisconnectCoreAsync();
 
-        var device = state.Devices[state.SelectedDeviceIndex];
         var factory = new CanonCameraFactory(loggerFactory.CreateLogger<CanonCamera>(), _time);
 
         var camera = device switch
@@ -1546,6 +1637,7 @@ public sealed partial class ViewerActions(
     {
         AbortScript();
         await _shutdown.CancelAsync();
+        if (_usbWatch is { } usbWatch) await usbWatch;
         await StopLiveViewLoopAsync();
         await DisconnectCoreAsync();
         _shutdown.Dispose();

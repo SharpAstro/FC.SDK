@@ -11,6 +11,11 @@
     <ProjectReference Include="..\FC.SDK\FC.SDK.csproj" />
   </ItemGroup>
 
+  <!-- The viewer's list of cameras is plain logic; the viewer itself needs a GPU stack no test here loads. -->
+  <ItemGroup>
+    <Compile Include="..\FC.SDK.Viewer\CameraChoices.cs" Link="Viewer\CameraChoices.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.3.0" />
     <PackageReference Include="Shouldly" Version="4.3.0" />

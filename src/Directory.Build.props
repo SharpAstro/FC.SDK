@@ -21,6 +21,13 @@
       AND Exists('$(MSBuildThisFileDirectory)..\..\SdlVulkan.Renderer\src\SdlVulkan.Renderer\SdlVulkan.Renderer.csproj')
       AND Exists('$(MSBuildThisFileDirectory)..\..\DIR.Lib\src\DIR.Lib\DIR.Lib.csproj')
       AND Exists('$(MSBuildThisFileDirectory)..\..\AppShell\src\SharpAstro.AppShell\SharpAstro.AppShell.csproj')">true</UseLocalSiblings>
+
+    <!-- USB.Lib has a switch of its own, off with the one above when that is switched off by hand. It shares no assembly
+         with those siblings, so it cannot make the graph half-local. And the list above has to stay within TianWen's own
+         list (its src/Directory.Build.props), which has no USB.Lib: in there, a TianWen build beside no USB.Lib clone
+         would take the codecs of this repo from packages and its own from source. -->
+    <UseLocalUsbLib Condition="'$(UseLocalUsbLib)' == '' AND '$(UseLocalSiblings)' != 'false'
+      AND Exists('$(MSBuildThisFileDirectory)..\..\USB.Lib\src\USB.Lib\USB.Lib.csproj')">true</UseLocalUsbLib>
   </PropertyGroup>
 
   <PropertyGroup>
@@ -33,7 +40,7 @@
          that needs it, so a release bump is this one line. Each job resolves it independently rather
          than taking a job output, because publish-viewer deliberately runs in PARALLEL with build;
          they cannot disagree, since they read the same file at the same commit. -->
-    <VersionMajorMinor>6.0</VersionMajorMinor>
+    <VersionMajorMinor>6.1</VersionMajorMinor>
     <!-- Local builds get Major.Minor.0; CI passes -p:Version=Major.Minor.<run><attempt>, and the
          condition lets it win. -->
     <VersionPrefix Condition="'$(VersionPrefix)' == ''">$(VersionMajorMinor).0</VersionPrefix>
