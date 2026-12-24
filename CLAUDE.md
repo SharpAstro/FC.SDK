@@ -553,6 +553,10 @@ used to stop only its own loop, and left a 6D on `PC` alone; the next session th
 value at rest and its stop fell back to `TFT`. `TearDownAsync` now calls `StopLiveViewAsync` first,
 bounded to 5 s. Written after it happened; the fix itself has not been re-run on a body.
 
+**A camera pulled during live view comes back with another value at rest.** A 6D whose hub was pulled mid-stream
+(2026-12-24, once) read 1 (`TFT`) in the next session, where that body rests at 0. The next start takes that for the value
+at rest, so its stop puts 1 back. It needed no power cycle: 96 real frames in 5 s, and a write of 0 stayed.
+
 `evfout` reads the property past the cache at rest, during and after each of three starts (default,
 PC alone, `TFT | PC`), counts real frames, and covers two starts with one stop and a body found on PC
 alone. With `--shoot` it also asks the operator to press the shutter button on the body in each
